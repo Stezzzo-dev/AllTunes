@@ -2,6 +2,7 @@ import os
 import re
 import threading
 import time
+from collections import OrderedDict
 from importlib.metadata import PackageNotFoundError, version as package_version
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
@@ -73,7 +74,8 @@ YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY", "").strip()
 # public browser session, so no credentials are needed for search, artists,
 # albums, playlists, and streaming. An optional browser auth file
 # (YTMUSIC_AUTH_FILE, created with `ytmusicapi browser`) unlocks the library
-# endpoints and signed-in metadata.
+# endpoints and signed-in metadata. The same session headers are sent to
+# Innertube player requests only, for optional signed-in streaming.
 #
 # Streaming resolves an audio-only format through the Innertube player
 # endpoint. IOS_PRODUCER returns direct audio URLs without n-sig decoding,
@@ -92,6 +94,9 @@ YTMUSIC_PLAYER_ENDPOINT = "https://www.youtube.com/youtubei/v1/player?prettyPrin
 YTMUSIC_STREAM_CACHE_MAX = 24
 YTMUSIC_STREAM_CACHE_MARGIN = 120
 YTMUSIC_TRENDING_CACHE_SECONDS = 300
+YTMUSIC_SEARCH_CACHE_SECONDS = 180
+YTMUSIC_DETAIL_CACHE_SECONDS = 300
+YTMUSIC_METADATA_CACHE_MAX = 128
 # The audio CDN refuses open-ended ranges and ranges larger than 1 MiB.
 YTMUSIC_RELAY_CHUNK = 1024 * 1024
 
@@ -230,12 +235,66 @@ def handle_ytmusic_problem(error):
     return jsonify(payload), error.status
 
 
+class _TimeoutSession(requests.Session):
+    """Requests session with finite timeouts and connection pooling."""
+
+    def __init__(self, timeout=(8, 15), pool_maxsize=16):
+        super().__init__()
+        self._default_timeout = timeout
+        adapter = requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=pool_maxsize)
+        self.mount("https://", adapter)
+        self.mount("http://", adapter)
+
+    def request(self, method, url, **kwargs):
+        kwargs.setdefault("timeout", self._default_timeout)
+        return super().request(method, url, **kwargs)
+
+
+class _ResponseCache:
+    """Small bounded in-memory TTL cache for public metadata responses."""
+
+    def __init__(self, ttl, maxsize):
+        self.ttl = float(ttl)
+        self.maxsize = int(maxsize)
+        self._items = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, key):
+        now = time.time()
+        with self._lock:
+            entry = self._items.get(key)
+            if not entry:
+                return None
+            expires_at, value = entry
+            if expires_at <= now:
+                self._items.pop(key, None)
+                return None
+            self._items.move_to_end(key)
+            return value
+
+    def put(self, key, value):
+        with self._lock:
+            self._items[key] = (time.time() + self.ttl, value)
+            self._items.move_to_end(key)
+            while len(self._items) > self.maxsize:
+                self._items.popitem(last=False)
+
+
 def _http_session():
     session = getattr(_http_state, "session", None)
     if session is None:
-        session = requests.Session()
+        session = _TimeoutSession(timeout=(8, 15))
         _http_state.session = session
     return session
+
+
+def _cached_json(cache, key, payload):
+    cache.put(key, payload)
+    return jsonify(payload)
+
+
+_search_cache = _ResponseCache(YTMUSIC_SEARCH_CACHE_SECONDS, YTMUSIC_METADATA_CACHE_MAX)
+_detail_cache = _ResponseCache(YTMUSIC_DETAIL_CACHE_SECONDS, YTMUSIC_METADATA_CACHE_MAX)
 
 
 def _ytmusic_auth_mode():
@@ -260,12 +319,13 @@ def _get_ytmusic():
     if client is not None and getattr(_ytmusic_state, "auth_mode", None) == auth_mode:
         return client
     try:
+        session = _TimeoutSession(timeout=(8, 15))
         if auth_mode == "browser":
             # Browser-cookie style auth file made with `ytmusicapi browser`.
-            client = YTMusic(YTMUSIC_AUTH_FILE, language="en")
+            client = YTMusic(YTMUSIC_AUTH_FILE, language="en", requests_session=session)
         else:
             # Unauthenticated public Innertube session: no account or cookies needed.
-            client = YTMusic(language="en")
+            client = YTMusic(language="en", requests_session=session)
     except Exception as error:
         detail = str(error).strip()[:160]
         raise YtMusicProblem(f"Could not start the music session. {detail}".strip(), 503)
@@ -544,7 +604,7 @@ def search():
         "key": YOUTUBE_API_KEY,
     }
     try:
-        response = requests.get(
+        response = _http_session().get(
             "https://www.googleapis.com/youtube/v3/search",
             params=params,
             timeout=12,
@@ -594,7 +654,8 @@ def ytmusic_status():
         "version": YTMUSIC_VERSION,
         "authMode": _ytmusic_auth_mode(),
         "libraryAuth": _ytmusic_auth_mode() == "browser",
-        "streaming": "Flask audio relay at /api/ytmusic/audio/<videoId>; Innertube clients in order: IOS_PRODUCER (direct AAC, full-file ranges), VISIONOS (with visitorData), ANDROID, IOS",
+        "signedInStreaming": _ytmusic_auth_mode() == "browser",
+        "streaming": "Flask audio relay at /api/ytmusic/audio/<videoId>; Innertube clients in order: IOS_PRODUCER (direct AAC, full-file ranges), VISIONOS (with visitorData), ANDROID, IOS. A browser auth file adds the signed-in session headers to player requests.",
     })
 
 
@@ -680,6 +741,12 @@ def ytmusic_search():
     if not query:
         return jsonify({"items": [], "message": "Enter a search term."})
     kind = (request.args.get("type") or "songs").strip().lower()
+    if kind not in {"songs", "artists", "albums", "playlists", "collections"}:
+        raise YtMusicProblem("Unknown search type. Use songs, artists, albums, playlists, or collections.", 400)
+    cache_key = (kind, query.casefold())
+    cached = _search_cache.get(cache_key)
+    if cached is not None:
+        return jsonify(cached)
     client = _get_ytmusic()
 
     if kind == "songs":
@@ -692,7 +759,7 @@ def ytmusic_search():
             track = _normalize_track(entry)
             if track:
                 items.append(track)
-        return jsonify({"items": items})
+        return _cached_json(_search_cache, cache_key, {"items": items})
 
     if kind == "artists":
         raw = _run_ytmusic(
@@ -700,7 +767,7 @@ def ytmusic_search():
             "Artist search failed.",
         )
         items = [artist for artist in (_normalize_artist(entry) for entry in (raw or [])[:8]) if artist][:4]
-        return jsonify({"items": items})
+        return _cached_json(_search_cache, cache_key, {"items": items})
 
     if kind == "albums":
         raw = _run_ytmusic(
@@ -708,7 +775,7 @@ def ytmusic_search():
             "Album search failed.",
         )
         items = [album for album in (_normalize_collection(entry, "album") for entry in (raw or [])[:6]) if album][:4]
-        return jsonify({"items": items})
+        return _cached_json(_search_cache, cache_key, {"items": items})
 
     if kind == "playlists":
         raw = _run_ytmusic(
@@ -716,7 +783,7 @@ def ytmusic_search():
             "Playlist search failed.",
         )
         items = [playlist for playlist in (_normalize_collection(entry, "playlist") for entry in (raw or [])[:6]) if playlist][:4]
-        return jsonify({"items": items})
+        return _cached_json(_search_cache, cache_key, {"items": items})
 
     if kind == "collections":
         items = []
@@ -737,7 +804,7 @@ def ytmusic_search():
         albums = [album for album in (_normalize_collection(entry, "album") for entry in albums_raw[:4]) if album]
         playlists = [playlist for playlist in (_normalize_collection(entry, "playlist") for entry in playlists_raw[:4]) if playlist]
         items = albums[:3] + playlists[:3]
-        return jsonify({"items": items})
+        return _cached_json(_search_cache, cache_key, {"items": items})
 
     raise YtMusicProblem("Unknown search type. Use songs, artists, albums, playlists, or collections.", 400)
 
@@ -746,6 +813,10 @@ def ytmusic_search():
 def ytmusic_artist(browse_id):
     if not BROWSE_ID_RE.match(browse_id or ""):
         raise YtMusicProblem("Invalid artist id.", 400)
+    cache_key = ("artist", browse_id)
+    cached = _detail_cache.get(cache_key)
+    if cached is not None:
+        return jsonify(cached)
     client = _get_ytmusic()
     raw = _run_ytmusic(
         lambda: client.get_artist(browse_id),
@@ -820,13 +891,19 @@ def ytmusic_artist(browse_id):
             break
 
     artist["trackCount"] = len(tracks)
-    return jsonify({"artist": artist, "tracks": tracks, "collections": collections})
+    payload = {"artist": artist, "tracks": tracks, "collections": collections}
+    _detail_cache.put(cache_key, payload)
+    return jsonify(payload)
 
 
 @app.get("/api/ytmusic/collection/<collection_id>")
 def ytmusic_collection(collection_id):
     if not BROWSE_ID_RE.match(collection_id or ""):
         raise YtMusicProblem("Invalid album or playlist id.", 400)
+    cache_key = ("collection", collection_id)
+    cached = _detail_cache.get(cache_key)
+    if cached is not None:
+        return jsonify(cached)
     client = _get_ytmusic()
     is_album = collection_id.startswith("MPREb_")
 
@@ -859,12 +936,14 @@ def ytmusic_collection(collection_id):
             )
             if track:
                 tracks.append(track)
-        return jsonify({
+        payload = {
             "collection": collection,
             "tracks": tracks,
             "totalTracks": total,
             "limited": total > len(tracks),
-        })
+        }
+        _detail_cache.put(cache_key, payload)
+        return jsonify(payload)
 
     raw = _run_ytmusic(
         lambda: client.get_playlist(collection_id, limit=YTMUSIC_COLLECTION_TRACK_LIMIT),
@@ -885,12 +964,14 @@ def ytmusic_collection(collection_id):
         if track:
             tracks.append(track)
     collection["trackCount"] = total
-    return jsonify({
+    payload = {
         "collection": collection,
         "tracks": tracks,
         "totalTracks": total,
         "limited": total > len(tracks),
-    })
+    }
+    _detail_cache.put(cache_key, payload)
+    return jsonify(payload)
 
 
 @app.get("/api/ytmusic/library/<section>")
@@ -985,6 +1066,31 @@ def _get_visitor_data():
     return value
 
 
+def _player_auth_headers():
+    """Session headers from a signed-in browser auth file, for player requests only.
+
+    ytmusicapi browser auth is the supported sign-in path on the server. When
+    YTMUSIC_AUTH_FILE is set, the same user session is sent to the Innertube
+    player so YouTube can apply the account's own playback permissions. The
+    file stays on the server; headers are never returned to clients.
+    """
+    if _ytmusic_auth_mode() != "browser":
+        return {}
+    try:
+        base = getattr(_get_ytmusic(), "base_headers", None) or {}
+    except YtMusicProblem:
+        return {}
+    wanted = {"cookie", "x-goog-authuser", "x-goog-visitor-id"}
+    picked = {}
+    for key, value in base.items():
+        if str(key).lower() not in wanted:
+            continue
+        text = str(value or "").strip()
+        if text and "\n" not in text and "\r" not in text:
+            picked[key] = text
+    return picked
+
+
 def _request_player(video_id, spec, visitor_data=""):
     headers = {
         "Content-Type": "application/json",
@@ -992,6 +1098,7 @@ def _request_player(video_id, spec, visitor_data=""):
         "Referer": "https://www.youtube.com/",
     }
     headers.update(spec["headers"])
+    headers.update(_player_auth_headers())
     client = dict(spec["client"])
     if spec.get("needs_visitor") and visitor_data:
         client["visitorData"] = visitor_data
