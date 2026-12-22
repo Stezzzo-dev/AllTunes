@@ -83,7 +83,7 @@ YOUTUBE_API_KEY=put_your_key_here
 FRONTEND_ORIGINS=http://127.0.0.1:5173,http://localhost:5173,http://127.0.0.1:5174,http://localhost:5174
 # Music source (Innertube) provider. Set to 0 to switch the backend off.
 YTMUSIC_ENABLED=1
-# Optional browser auth file made with ytmusicapi browser (unlocks the library endpoints).
+# Optional browser auth file made with ytmusicapi browser (unlocks the library endpoints and signed-in streaming; keep it private and out of git).
 YTMUSIC_AUTH_FILE=
 ```
 

@@ -2,8 +2,10 @@
 # One Docker web service serves the React/Vite website, PWA files, Flask API,
 # and audio relay from the same HTTPS origin. See DEPLOYMENT.md before you run
 # it: the Free plan spins down after 15 idle minutes. Applying this file in
-# Render creates or syncs the service; once the repository is connected to a
-# Blueprint, later commits on the branch sync automatically.
+# Render creates or syncs the service. Later commits on the branch sync through
+# the Blueprint when auto-deploy is enabled for the service; if a push does not
+# start a deploy, use Manual Deploy > Deploy latest commit in the dashboard and
+# verify the live commit matches GitHub.
 #
 # SITE_URL is copied from Render's built-in RENDER_EXTERNAL_URL, so canonical
 # and social preview URLs use the service's HTTPS onrender.com origin. After
@@ -18,6 +20,9 @@ services:
     envVars:
       - key: YTMUSIC_ENABLED
         value: "1"
+      # Optional signed-in streaming: upload a `ytmusicapi browser` auth file as
+      # a Render Secret File (for example /etc/secrets/browser.json), then set
+      # YTMUSIC_AUTH_FILE in the dashboard. Do not put the file or secrets here.
       - key: SITE_URL
         fromService:
           type: web
