@@ -11,19 +11,24 @@ const apiProxy = {
   },
 }
 
-// Fill the default title/description and canonical and social preview URLs.
-// A production Docker build can leave SITE_URL empty: Flask fills the URL
-// placeholders at request time from SITE_URL or the incoming host name, and
-// replaces the default title/description for artist, album, and search links.
-function allTunesSiteUrlPlugin(configured) {
+// Fill the default title/description and the social preview origin.
+// In development Vite fills both URL placeholders with the dev origin.
+// In a production build, __SITE_URL__ is filled when SITE_URL is set, but
+// __PAGE_URL__ always stays for Flask: it fills canonical, og:url, and JSON-LD
+// URLs per request so deep links keep their own path (and falls back to
+// SITE_URL, RENDER_EXTERNAL_URL, or the request host when SITE_URL is empty).
+export function allTunesSiteUrlPlugin(configured) {
   const title = 'AllTunes — Music discovery'
   const description = 'AllTunes is a free music website and installable app. Search millions of songs, follow charts and artists, build playlists, and keep music playing in the background.'
   return {
     name: 'alltunes-site-url',
     transformIndexHtml(html, context) {
-      const base = configured || (context.server ? `http://localhost:${context.server.config.server.port || 5173}` : '')
+      const server = context?.server
+      const base = configured || (server ? `http://localhost:${server.config.server.port || 5173}` : '')
       let output = html.replaceAll('__PAGE_TITLE__', title).replaceAll('__PAGE_DESCRIPTION__', description)
-      if (base) output = output.replaceAll('__SITE_URL__', base).replaceAll('__PAGE_URL__', `${base}/`)
+      if (base) output = output.replaceAll('__SITE_URL__', base)
+      // Keep __PAGE_URL__ for Flask in production builds so deep links keep their path.
+      if (server) output = output.replaceAll('__PAGE_URL__', `${base}/`)
       return output
     },
   }

@@ -8,7 +8,8 @@
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 import {
@@ -1152,4 +1153,31 @@ test('website metadata, social preview, and production hosting are wired', () =>
   assert.ok(existsSync(`${root}.dockerignore`))
   assert.ok(existsSync(`${root}DEPLOYMENT.md`))
   assert.equal(envExample.startsWith('[TEMPLATE]'), false)
+})
+
+test('production build keeps __PAGE_URL__ for Flask deep-link metadata', () => {
+  const root = fileURLToPath(new URL('../../', import.meta.url))
+  const outDir = `${root}frontend/.test-build-meta`
+  rmSync(outDir, { recursive: true, force: true })
+  try {
+    const build = spawnSync(process.execPath, [
+      `${root}frontend/node_modules/vite/bin/vite.js`,
+      'build',
+      '--outDir', outDir,
+      '--emptyOutDir',
+    ], {
+      cwd: `${root}frontend`,
+      env: { ...process.env, SITE_URL: 'https://tunes.example' },
+      encoding: 'utf8',
+    })
+    assert.equal(build.status, 0, build.stderr || build.stdout)
+    const built = readFileSync(`${outDir}/index.html`, 'utf8')
+    assert.ok(built.includes('https://tunes.example/og-image.png'), 'build fills the social image origin')
+    assert.ok(built.includes('<link rel="canonical" href="__PAGE_URL__" />'), 'canonical URL stays for Flask')
+    assert.ok(built.includes('<meta property="og:url" content="__PAGE_URL__" />'), 'og:url stays for Flask')
+    assert.ok(built.includes('"url": "__PAGE_URL__"'), 'JSON-LD URL stays for Flask')
+    assert.equal(built.includes('href="https://tunes.example/"'), false, 'deep links are not frozen to the root URL')
+  } finally {
+    rmSync(outDir, { recursive: true, force: true })
+  }
 })

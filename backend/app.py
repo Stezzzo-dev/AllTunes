@@ -54,6 +54,16 @@ FRONTEND_ORIGINS = [
 ]
 CORS(app, resources={r"/api/*": {"origins": FRONTEND_ORIGINS}})
 
+
+@app.after_request
+def add_security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    if request.is_secure:
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
+    return response
+
+
 YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY", "").strip()
 
 # ---------------------------------------------------------------------------
@@ -1304,8 +1314,9 @@ def _render_spa_html(dist, page_path=None):
         .replace("__SITE_URL__", str(html_escape(base)))
         .replace("__PAGE_URL__", str(html_escape(page_url)))
     )
-    # Vite fills the default title/description at build time, so replace those
-    # strings too for deep links when SITE_URL was set during the build.
+    # Vite fills the default title/description at build time when SITE_URL is
+    # set, so replace those strings too for deep links. Vite leaves
+    # __PAGE_URL__ in production builds; Flask replaces it above per request.
     if title != SPA_TITLE:
         rendered = rendered.replace(SPA_TITLE, title_html)
     if description != SPA_DESCRIPTION:

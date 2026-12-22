@@ -241,10 +241,11 @@ npm run preview
 
 AllTunes serves the built website, PWA files, Flask API, and audio relay from one HTTPS origin. Do not use `npm run preview` for the public site; it is only for local checks.
 
-- Read `DEPLOYMENT.md` in the project root. It compares low-cost hosts and recommends Render as one Docker web service.
-- Add `render.yaml` and the repository to Render as a Blueprint. Render builds the `Dockerfile`, gives you an HTTPS URL, and lets you add a custom domain.
-- Set `SITE_URL` to your public HTTPS address (for example `https://tunes.example.com`) and `YOUTUBE_API_KEY` if you use the Videos source.
-- The same HTTPS address is the website and the installable app. Nothing is purchased or deployed until you approve it in your hosting account.
+- Read `DEPLOYMENT.md` in the project root. It compares low-cost hosts, explains the production setup, and records the live deployment checks and limits.
+- AllTunes is deployed at https://alltunes.onrender.com from the `AllTunes` Blueprint. See the live deployment section in `DEPLOYMENT.md` for current limits (Free sleep, the Render relay block, and the optional Videos key).
+- To host it elsewhere, add `render.yaml` and the repository to Render as a Blueprint. Render builds the `Dockerfile`, gives you an HTTPS URL, and lets you add a custom domain.
+- The Blueprint sets `SITE_URL` from `RENDER_EXTERNAL_URL`. After adding a custom domain, set `SITE_URL` to that HTTPS origin and rebuild. Add `YOUTUBE_API_KEY` only if you use the Videos source.
+- The same HTTPS address is the website and the installable app. Do not purchase paid plans or domains without approval.
 
 ### Open AllTunes on an actual iPhone
 
@@ -286,7 +287,7 @@ The behavior below is implemented and was tested only in desktop Chromium with a
 
 ## Important notes
 
-- This project is ready to host as a public HTTPS website and installable app. The local steps in this guide do not deploy it; see `DEPLOYMENT.md` for hosting.
+- AllTunes is deployed as a public HTTPS website and installable app at https://alltunes.onrender.com. See `DEPLOYMENT.md` for production checks, current limits, and hosting options.
 - The embedded video player may show ads and controls provided by YouTube. AllTunes does not block ads, extract audio, or bypass playback rules.
 - Video search API availability and quota limits may change. Review the official documentation: https://developers.google.com/youtube/v3/getting-started
 - The Music source uses YouTube's unofficial Innertube interface through `ytmusicapi` and depends on the local Flask backend. It may stop working when YouTube changes its interface.

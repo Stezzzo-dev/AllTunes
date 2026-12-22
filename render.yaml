@@ -1,8 +1,9 @@
 # Render Blueprint for AllTunes.
 # One Docker web service serves the React/Vite website, PWA files, Flask API,
 # and audio relay from the same HTTPS origin. See DEPLOYMENT.md before you run
-# it: the Free plan spins down after 15 idle minutes. Nothing is deployed
-# automatically by this file.
+# it: the Free plan spins down after 15 idle minutes. Applying this file in
+# Render creates or syncs the service; once the repository is connected to a
+# Blueprint, later commits on the branch sync automatically.
 #
 # SITE_URL is copied from Render's built-in RENDER_EXTERNAL_URL, so canonical
 # and social preview URLs use the service's HTTPS onrender.com origin. After
