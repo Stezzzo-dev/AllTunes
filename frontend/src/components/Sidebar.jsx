@@ -1,12 +1,14 @@
+import { memo } from 'react'
 import { House, Search, Library, Heart, Plus, Headphones, Settings, ListMusic, BarChart3 } from 'lucide-react'
 import { PLAYLISTS } from '../data/home.js'
 import Brand from './Brand.jsx'
+import Artwork from './Artwork.jsx'
 
 function countLabel(count) {
   return `${count} ${count === 1 ? 'track' : 'tracks'}`
 }
 
-export default function Sidebar({
+function Sidebar({
   activeTab,
   favoritesCount,
   playlists,
@@ -76,9 +78,12 @@ export default function Sidebar({
                 onClick={() => onOpenPlaylist(playlist.id)}
                 title={`Open ${playlist.name}`}
               >
-                {playlist.tracks[0]?.thumbnail
-                  ? <img className="playlist-art" src={playlist.tracks[0].thumbnail} alt="" loading="lazy" />
-                  : <span className="playlist-art playlist-art-fallback" aria-hidden="true"><ListMusic size={18} /></span>}
+                <Artwork
+                  className="playlist-art"
+                  src={playlist.tracks[0]?.thumbnail}
+                  alt=""
+                  fallback={<span className="playlist-art playlist-art-fallback" aria-hidden="true"><ListMusic size={18} /></span>}
+                />
                 <span className="playlist-copy"><b>{playlist.name}</b><small>{countLabel(playlist.tracks.length)}</small></span>
               </button>
             ))}
@@ -99,7 +104,7 @@ export default function Sidebar({
               onClick={() => onPlaylist(playlist.query)}
               title={`Search ${playlist.name}`}
             >
-              <img className="playlist-art" src={playlist.art} alt="" loading="lazy" />
+              <img className="playlist-art" src={playlist.art} alt="" loading="lazy" decoding="async" />
               <span className="playlist-copy"><b>{playlist.name}</b><small>{playlist.count}</small></span>
             </button>
           ))}
@@ -126,3 +131,5 @@ export default function Sidebar({
     </aside>
   )
 }
+
+export default memo(Sidebar)

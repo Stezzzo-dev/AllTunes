@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react'
+import { memo, useEffect, useMemo, useState } from 'react'
+import Artwork from './Artwork.jsx'
 import {
   BarChart3, Clock3, Music2, Users, Play, Pause, CheckCircle2, SkipForward,
   Square, FastForward, Headphones, Disc3,
@@ -55,7 +56,7 @@ function initials(name) {
   return `${first}${second}`.toUpperCase()
 }
 
-export default function StatsView({ listening, storageWarning = false, onExplore }) {
+function StatsView({ listening, storageWarning = false, onExplore }) {
   const [period, setPeriod] = useState('all')
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [selectedBucketKey, setSelectedBucketKey] = useState(null)
@@ -234,9 +235,7 @@ export default function StatsView({ listening, storageWarning = false, onExplore
                     <li className="stats-track-row" key={track.trackId}>
                       <span className="stats-rank">{index + 1}</span>
                       <span className="stats-art" aria-hidden="true">
-                        {track.thumbnail
-                          ? <img src={track.thumbnail} alt="" loading="lazy" />
-                          : <Music2 size={18} />}
+                        <Artwork src={track.thumbnail} alt="" fallback={<Music2 size={18} />} />
                       </span>
                       <span className="stats-track-copy">
                         <b title={track.title}>{track.title}</b>
@@ -352,3 +351,5 @@ export default function StatsView({ listening, storageWarning = false, onExplore
     </section>
   )
 }
+
+export default memo(StatsView)

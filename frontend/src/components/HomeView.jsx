@@ -1,6 +1,8 @@
+import { memo } from 'react'
 import { Search, Play, Moon, Repeat2, Sparkles, Sparkle, ArrowRight, MoreHorizontal, Music2, LoaderCircle } from 'lucide-react'
 import { MOODS, PLAYLISTS, TRENDING_CHARTS } from '../data/home.js'
 import TrackRow from './TrackRow.jsx'
+import Artwork from './Artwork.jsx'
 
 const MOOD_ICONS = { moon: Moon, repeat: Repeat2, sparkles: Sparkles, focus: Sparkle }
 
@@ -23,7 +25,7 @@ function DiscoveryList({ items, current, onPlay, onToggleFavorite, isFavorite, o
   )
 }
 
-export default function HomeView({
+function HomeView({
   onSearch,
   onMoreLikeThis,
   onExplore,
@@ -67,7 +69,7 @@ export default function HomeView({
             onClick={() => onSearch(playlist.query)}
             title={`Search ${playlist.name}`}
           >
-            <img src={playlist.art} alt="" loading="lazy" />
+            <img src={playlist.art} alt="" loading="lazy" decoding="async" />
             <span><b>{playlist.name}</b><small>{playlist.count}</small></span>
           </button>
         ))}
@@ -89,7 +91,7 @@ export default function HomeView({
                 onClick={() => onSearch(mood.query)}
                 aria-label={`Search ${mood.name}: ${mood.desc}`}
               >
-                <img className="mood-bg" src={mood.art} alt="" loading="lazy" />
+                <img className="mood-bg" src={mood.art} alt="" loading="lazy" decoding="async" />
                 <span className="mood-icon" aria-hidden="true"><Icon size={22} /></span>
                 <span className="mood-info"><b>{mood.name}</b><span>{mood.desc}</span></span>
                 <span className="mood-play" aria-hidden="true"><Play size={15} fill="currentColor" /></span>
@@ -211,9 +213,11 @@ export default function HomeView({
               title={`Play ${card.title}`}
             >
               <span className="recent-art">
-                {card.image
-                  ? <img src={card.image} alt="" loading="lazy" />
-                  : <span className="recent-art-fallback" aria-hidden="true"><Music2 size={26} /></span>}
+                <Artwork
+                  src={card.image}
+                  alt=""
+                  fallback={<span className="recent-art-fallback" aria-hidden="true"><Music2 size={26} /></span>}
+                />
                 <span className="recent-play" aria-hidden="true"><Play size={18} fill="currentColor" /></span>
               </span>
               <span className="recent-meta">
@@ -230,3 +234,5 @@ export default function HomeView({
     </>
   )
 }
+
+export default memo(HomeView)

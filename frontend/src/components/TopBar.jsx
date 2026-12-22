@@ -1,6 +1,7 @@
+import { memo } from 'react'
 import { Search, X, Bell, SlidersHorizontal, Settings } from 'lucide-react'
 
-export default function TopBar({
+function TopBar({
   query,
   onQueryChange,
   onSubmit,
@@ -66,3 +67,5 @@ export default function TopBar({
     </header>
   )
 }
+
+export default memo(TopBar)

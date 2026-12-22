@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react'
+import { memo, useEffect, useState } from 'react'
 import { ArrowLeft, Play, ExternalLink, Disc3, LoaderCircle } from 'lucide-react'
 import { getProvider } from '../providers/index.js'
 import TrackRow from './TrackRow.jsx'
+import Artwork from './Artwork.jsx'
 
-export default function AlbumView({
+function AlbumView({
   playlistId,
   providerId = 'ytmusic',
   initialName = '',
@@ -122,7 +123,7 @@ export default function AlbumView({
         <>
           <header className="detail-hero">
             <span className="detail-avatar detail-cover">
-              {collection.thumbnail ? <img src={collection.thumbnail} alt="" /> : <Disc3 size={34} />}
+              <Artwork src={collection.thumbnail} alt="" loading="eager" fallback={<Disc3 size={34} />} />
             </span>
             <div className="detail-copy">
               <p className="eyebrow">{collection.typeLabel}</p>
@@ -190,3 +191,5 @@ export default function AlbumView({
     </section>
   )
 }
+
+export default memo(AlbumView)

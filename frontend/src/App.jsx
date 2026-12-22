@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
-import { ListMusic } from 'lucide-react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ListMusic, LoaderCircle } from 'lucide-react'
 import {
   PRESETS, DEFAULT_STATE,
   matchPreset, loadSettings, saveSettings, applyEngineState,
@@ -7,6 +7,7 @@ import {
 } from './audio/SoundEngine.js'
 import { detectIOS, detectStandalone, enablePlaybackAudioSession, isLoopWrapSeek } from './audio/platform.js'
 import { createMediaSessionController } from './audio/mediaSession.js'
+import { createProgressStore } from './audio/progressStore.js'
 import { API_BASE } from './api.js'
 import {
   applyDocumentMetadata, buildHistoryEntry, detailPath, libraryIntentFromRoute, libraryPath,
@@ -19,15 +20,25 @@ import Sidebar from './components/Sidebar.jsx'
 import TopBar from './components/TopBar.jsx'
 import HomeView from './components/HomeView.jsx'
 import SearchView from './components/SearchView.jsx'
-import LibraryView from './components/LibraryView.jsx'
 import QueuePanel from './components/QueuePanel.jsx'
 import PlayerStage from './components/PlayerStage.jsx'
 import PlayerBar from './components/PlayerBar.jsx'
-import SoundEnginePanel from './components/SoundEnginePanel.jsx'
-import SettingsPanel from './components/SettingsPanel.jsx'
-import StatsView from './components/StatsView.jsx'
-import ArtistView from './components/ArtistView.jsx'
-import AlbumView from './components/AlbumView.jsx'
+
+// Secondary views and panels load on demand so the first visit downloads less
+// JavaScript. They are prefetched when the browser is idle so opening them is
+// still instant after the first paint.
+const loadLibraryView = () => import('./components/LibraryView.jsx')
+const loadStatsView = () => import('./components/StatsView.jsx')
+const loadArtistView = () => import('./components/ArtistView.jsx')
+const loadAlbumView = () => import('./components/AlbumView.jsx')
+const loadSettingsPanel = () => import('./components/SettingsPanel.jsx')
+const loadSoundEnginePanel = () => import('./components/SoundEnginePanel.jsx')
+const LibraryView = lazy(loadLibraryView)
+const StatsView = lazy(loadStatsView)
+const ArtistView = lazy(loadArtistView)
+const AlbumView = lazy(loadAlbumView)
+const SettingsPanel = lazy(loadSettingsPanel)
+const SoundEnginePanel = lazy(loadSoundEnginePanel)
 import { applyTheme, loadTheme, saveTheme } from './theme/themes.js'
 import { extractArtworkPalette, applyDynamicTheme, clearDynamicTheme } from './theme/artwork.js'
 import {
@@ -149,8 +160,6 @@ export default function App() {
   const [audioError, setAudioError] = useState('')
   const [streamBlocked, setStreamBlocked] = useState(false)
   const [audioLoading, setAudioLoading] = useState(false)
-  const [audioTime, setAudioTime] = useState(0)
-  const [audioDuration, setAudioDuration] = useState(0)
   const [showQueue, setShowQueue] = useState(initialQueueVisibility)
   const [source, setSource] = useState(initialRoute.name === 'search' ? initialRoute.source : DEFAULT_SEARCH_PROVIDER)
   const [searchMode, setSearchMode] = useState(initialRoute.searchMode)
@@ -168,7 +177,6 @@ export default function App() {
   const [youtubeReady, setYoutubeReady] = useState(false)
   const [youtubeError, setYoutubeError] = useState(null)
   const [youtubeVolume, setYouTubeVolume] = useState(() => sound.volume)
-  const [youtubeProgress, setYoutubeProgress] = useState({ current: 0, duration: 0 })
   const [playback, setPlayback] = useState(loadPlaybackSettings)
   const [detailStack, setDetailStack] = useState(initialRoute.detailStack)
   const [searchArtists, setSearchArtists] = useState([])
@@ -203,6 +211,11 @@ export default function App() {
   const searchRef = useRef(null)
   const audioRef = useRef(null)
   const stageRef = useRef(null)
+  const audioProgressRef = useRef(null)
+  if (audioProgressRef.current === null) audioProgressRef.current = createProgressStore()
+  const youtubeProgressRef = useRef(null)
+  if (youtubeProgressRef.current === null) youtubeProgressRef.current = createProgressStore()
+  const audioLoadTimerRef = useRef(null)
   const localUrlsRef = useRef(new Set())
   const queueCycleRef = useRef(savedQueueRef.current.cycle)
   const searchAbortRef = useRef(null)
@@ -329,6 +342,60 @@ export default function App() {
       .catch(() => setApiReady(false))
   }, [])
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined
+    let cancelled = false
+    let idleId = null
+    let timerId = null
+    const load = () => {
+      if (cancelled) return
+      Promise.allSettled([
+        loadLibraryView(), loadStatsView(), loadArtistView(), loadAlbumView(),
+        loadSettingsPanel(), loadSoundEnginePanel(),
+      ])
+    }
+    const schedule = () => {
+      if (cancelled) return
+      if (typeof window.requestIdleCallback === 'function') {
+        idleId = window.requestIdleCallback(load, { timeout: 5000 })
+      } else {
+        timerId = window.setTimeout(load, 2000)
+      }
+    }
+    const start = () => {
+      // Wait until after the load event so the first paint keeps full priority.
+      timerId = window.setTimeout(schedule, 1500)
+    }
+    if (document.readyState === 'complete') start()
+    else window.addEventListener('load', start, { once: true })
+    return () => {
+      cancelled = true
+      window.removeEventListener('load', start)
+      if (timerId) window.clearTimeout(timerId)
+      if (idleId !== null && typeof window.cancelIdleCallback === 'function') window.cancelIdleCallback(idleId)
+    }
+  }, [])
+
+  useEffect(() => {
+    function handleOffline() {
+      showToast('You are offline. Some features need an internet connection.')
+    }
+    function handleOnline() {
+      showToast('Back online.')
+      fetch(`${API_BASE}/health`)
+        .then(response => response.json())
+        .then(data => setApiReady(Boolean(data.youtube_configured)))
+        .catch(() => {})
+    }
+    window.addEventListener('offline', handleOffline)
+    window.addEventListener('online', handleOnline)
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) handleOffline()
+    return () => {
+      window.removeEventListener('offline', handleOffline)
+      window.removeEventListener('online', handleOnline)
+    }
+  }, [])
+
   useEffect(() => { saveFavorites(favorites) }, [favorites])
   useEffect(() => { saveRecent(recent) }, [recent])
   useEffect(() => { savePlaylists(playlists) }, [playlists])
@@ -445,6 +512,7 @@ export default function App() {
     clearTimeout(toastTimerRef.current)
     clearTimeout(youtubeSeekTimerRef.current)
     if (manualSeekTimerRef.current) window.clearTimeout(manualSeekTimerRef.current)
+    clearAudioLoadTimer()
     endCrossfade()
     stopPreload()
     clearDynamicTheme()
@@ -637,6 +705,26 @@ export default function App() {
     return () => controller.abort()
   }, [pickedSeedKey, pickedReload])
 
+  // Warm the backend's short stream URL cache for the next remote track. This
+  // fetches JSON only (no audio bytes). It matters on iPhone, where the next
+  // track loads on the same <audio> element when the current one ends, and
+  // desktop gapless preload is off. Desktop preload already resolves the next
+  // track, so skip the extra request there.
+  useEffect(() => {
+    if (!html5Current || !queue.length) return undefined
+    if (!NATIVE_BACKGROUND_AUDIO && playbackRef.current?.gaplessPreload) return undefined
+    const next = prepareTrack(queue[0])
+    if (!next || getTrackProvider(next)?.id !== 'ytmusic') return undefined
+    const videoId = String(next.videoId || String(next.id || '').replace(/^ytmusic-/, ''))
+    if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) return undefined
+    const controller = new AbortController()
+    fetch(`${API_BASE}/ytmusic/stream/${encodeURIComponent(videoId)}`, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    }).catch(() => {})
+    return () => controller.abort()
+  }, [current?.id, html5Current, queue])
+
   // Gapless preload: buffer the next native track before the current one ends.
   // On iPhone the next track loads on the same playing <audio> element instead.
   useEffect(() => {
@@ -713,8 +801,8 @@ export default function App() {
   // the Sound Engine. iPhone and iPad use the direct <audio> output so iOS can
   // keep the media session alive for lock-screen and app-switch playback.
   useEffect(() => {
-    setAudioTime(0)
-    setAudioDuration(0)
+    audioProgressRef.current.reset()
+    clearAudioLoadTimer()
 
     const audio = audioRef.current
 
@@ -724,9 +812,11 @@ export default function App() {
     }
 
     const provider = getTrackProvider(current)
-    setAudioLoading(Boolean(provider?.capabilities.streamingAudio))
+    const streaming = Boolean(provider?.capabilities.streamingAudio)
+    setAudioLoading(streaming)
     setAudioError('')
     setStreamBlocked(false)
+    if (streaming) armAudioLoadTimer()
 
     let cancelled = false
     let context = null
@@ -806,6 +896,7 @@ export default function App() {
 
     return () => {
       cancelled = true
+      clearAudioLoadTimer()
       if (context && handleContextState) context.removeEventListener('statechange', handleContextState)
       // A handoff already switched this element to the next native track.
       if (iosHandoffRef.current) return
@@ -825,6 +916,75 @@ export default function App() {
       preload.load()
     } catch (error) {
       // The preload element is already gone.
+    }
+  }
+
+  function clearAudioLoadTimer() {
+    if (audioLoadTimerRef.current) {
+      window.clearTimeout(audioLoadTimerRef.current)
+      audioLoadTimerRef.current = null
+    }
+  }
+
+  // A stalled request must never leave the player loading forever. After 20
+  // seconds without playback, stop the spinner, explain the delay, and offer
+  // Retry and (for remote tracks) the video fallback.
+  function armAudioLoadTimer() {
+    clearAudioLoadTimer()
+    if (typeof window === 'undefined') return
+    audioLoadTimerRef.current = window.setTimeout(() => {
+      audioLoadTimerRef.current = null
+      const provider = getTrackProvider(currentRef.current)
+      const audio = audioRef.current
+      if (!provider?.capabilities?.streamingAudio) return
+      if (audio && !audio.paused && audio.readyState >= 3) return
+      const offline = typeof navigator !== 'undefined' && navigator.onLine === false
+      setAudioLoading(false)
+      setAudioPlaying(false)
+      setAudioError(offline
+        ? 'You are offline. Reconnect to the internet, then press Retry.'
+        : 'This track is taking too long to load. Check your connection and press Retry.')
+      if (!offline && typeof provider.toEmbeddedTrack === 'function') setStreamBlocked(true)
+      mediaSessionRef.current.setPlaybackState('paused')
+    }, 20000)
+  }
+
+  function retryAudio() {
+    const audio = audioRef.current
+    const track = currentRef.current
+    const provider = getTrackProvider(track)
+    if (!audio || !track || !liveRef.current?.html5Current) return
+    endCrossfade()
+    clearAudioLoadTimer()
+    iosHandoffRef.current = null
+    enablePlaybackAudioSession()
+    setAudioError('')
+    setStreamBlocked(false)
+    setAudioPlaying(false)
+    const streaming = Boolean(provider?.capabilities?.streamingAudio)
+    setAudioLoading(streaming)
+    if (webAudioPathRef.current) resumeAudio().catch(() => {})
+    try {
+      if (track.audioUrl) audio.src = track.audioUrl
+      audio.load()
+      audio.loop = NATIVE_BACKGROUND_AUDIO
+    } catch (error) {
+      setAudioError('This audio could not be loaded. Try the video player or another track.')
+      setAudioLoading(false)
+      return
+    }
+    applyPlaybackRate(audio)
+    setAudioElementGain(audio, elementGain())
+    if (streaming) armAudioLoadTimer()
+    const attempt = audio.play()
+    if (attempt && typeof attempt.catch === 'function') {
+      attempt.catch(() => {
+        setAudioPlaying(false)
+        setAudioLoading(false)
+        clearAudioLoadTimer()
+        setAudioError(audioErrorMessage(getTrackProvider(currentRef.current)))
+        mediaSessionRef.current.setPlaybackState('paused')
+      })
     }
   }
 
@@ -914,7 +1074,7 @@ export default function App() {
     } catch (error) {
       try { audio.currentTime = target } catch (innerError) { /* stream is not seekable */ }
     }
-    setAudioTime(target)
+    audioProgressRef.current.setCurrent(target)
     syncMediaPositionState(true)
   }
 
@@ -1188,17 +1348,27 @@ export default function App() {
     setSource(targetId)
     if (!options.keepUrl) writeHistory(searchPath(clean, targetId), { detailStack: [] })
 
+    let resultsShown = false
     try {
-      const [items, extras] = await Promise.all([
-        provider.search(clean, { apiBase: API_BASE, signal: controller.signal }),
-        searchExtras(provider, clean, controller.signal),
-      ])
+      const items = await provider.search(clean, { apiBase: API_BASE, signal: controller.signal })
       if (controller.signal.aborted) return
+      resultsShown = true
+      // Show song results right away. Artists and releases fill in when ready,
+      // so a slow extra lookup never delays the tracks the listener asked for.
       setResults(items)
-      setSearchArtists(extras.artists)
-      setSearchAlbums(extras.albums)
+      setLoading(false)
       // Only successful searches enter the history.
       setSearchHistory(old => addSearchTerm(old, clean))
+      searchExtras(provider, clean, controller.signal)
+        .then(extras => {
+          if (controller.signal.aborted) return
+          setSearchArtists(extras.artists)
+          setSearchAlbums(extras.albums)
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (searchAbortRef.current === controller) searchAbortRef.current = null
+        })
     } catch (e) {
       if (e?.name === 'AbortError' || controller.signal.aborted) return
       setError(e.message || 'Could not search right now.')
@@ -1207,10 +1377,12 @@ export default function App() {
       setSearchArtists([])
       setSearchAlbums([])
     } finally {
-      if (searchAbortRef.current === controller) {
+      if (searchAbortRef.current === controller && !resultsShown) {
         searchAbortRef.current = null
         setLoading(false)
       }
+      // After results are shown, the controller stays current until the extras
+      // settle, so a new search can abort pending artist and album requests.
     }
   }
 
@@ -1291,10 +1463,11 @@ export default function App() {
     setYoutubePlaying(false)
     setYoutubeReady(false)
     setYoutubeError(null)
-    setYoutubeProgress({ current: 0, duration: 0 })
+    youtubeProgressRef.current.reset()
     youtubeControlsRef.current = null
     setPlayToken(value => value + 1)
     setAudioLoading(false)
+    clearAudioLoadTimer()
     setStreamBlocked(false)
 
     // Every new YouTube track opens the visible video window.
@@ -1345,7 +1518,7 @@ export default function App() {
         enablePlaybackAudioSession()
         markManualSeek()
         try { audio.currentTime = 0 } catch (restartError) { /* stream is not seekable */ }
-        setAudioTime(0)
+        audioProgressRef.current.setCurrent(0)
         lastAudioTimeRef.current = 0
         if (webAudioPathRef.current) resumeAudio().catch(() => {})
         const attempt = audio.play()
@@ -1433,9 +1606,9 @@ export default function App() {
     }
     beginTrack(target, source)
     setAudioError('')
-    setAudioTime(0)
-    setAudioDuration(0)
+    audioProgressRef.current.reset()
     setAudioLoading(false)
+    clearAudioLoadTimer()
     lastAudioTimeRef.current = 0
     manualSeekRef.current = false
     try { audio.pause() } catch (pauseError) { /* element is already paused */ }
@@ -1473,7 +1646,7 @@ export default function App() {
     endCrossfade()
     setAudioPlaying(false)
     setAudioLoading(false)
-    setAudioTime(0)
+    audioProgressRef.current.setCurrent(0)
     setStreamBlocked(false)
     const duration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : Number(current?.duration) || 0
     trackerRef.current.complete({
@@ -1846,6 +2019,7 @@ export default function App() {
   }
 
   function handleAudioPlay() {
+    clearAudioLoadTimer()
     setAudioPlaying(true)
     setAudioLoading(false)
     setAudioError('')
@@ -1877,6 +2051,7 @@ export default function App() {
   }
 
   function handleAudioPause() {
+    clearAudioLoadTimer()
     setAudioPlaying(false)
     setAudioLoading(false)
     if (ignoreNextPauseRef.current || Date.now() < ignorePauseUntilRef.current) {
@@ -1901,9 +2076,10 @@ export default function App() {
 
   function handleAudioEnded() {
     endCrossfade()
+    clearAudioLoadTimer()
     setAudioPlaying(false)
     setAudioLoading(false)
-    setAudioTime(0)
+    audioProgressRef.current.setCurrent(0)
     const audio = audioRef.current
     // Only a real media `ended` event marks a track as completed (local files and native streams).
     trackerRef.current.complete(audio ? {
@@ -1935,14 +2111,22 @@ export default function App() {
 
   function handleAudioError() {
     endCrossfade()
+    clearAudioLoadTimer()
     const provider = getTrackProvider(current)
     const failedTrack = current
     setAudioPlaying(false)
     setAudioLoading(false)
-    setAudioError(audioErrorMessage(provider))
     mediaSessionRef.current.setPlaybackState('paused')
     syncMediaPositionState(true)
     trackerRef.current.endActive('stopped')
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setStreamBlocked(false)
+      setAudioError('You are offline. Reconnect to the internet, then press Retry.')
+      return
+    }
+
+    setAudioError(audioErrorMessage(provider))
 
     // Remote streams explain the block and offer the embedded YouTube
     // player as a fallback when the provider supports both.
@@ -1959,7 +2143,7 @@ export default function App() {
   function handleTimeUpdate(event) {
     const audio = event.currentTarget
     lastAudioTimeRef.current = Number.isFinite(audio.currentTime) ? audio.currentTime : 0
-    setAudioTime(audio.currentTime || 0)
+    audioProgressRef.current.setCurrent(audio.currentTime || 0)
     syncMediaPositionState(false)
     trackerRef.current.noteLocalProgress({
       currentTime: audio.currentTime,
@@ -1974,7 +2158,7 @@ export default function App() {
   function handleDurationChange(event) {
     const audio = event.currentTarget
     const value = audio.duration
-    setAudioDuration(Number.isFinite(value) && value > 0 ? value : 0)
+    audioProgressRef.current.setDuration(Number.isFinite(value) && value > 0 ? value : 0)
     syncMediaPositionState(true)
     if (Number.isFinite(value) && value > 0) {
       trackerRef.current.noteLocalProgress({
@@ -1989,10 +2173,13 @@ export default function App() {
   // Native streams such as YouTube Music can buffer while the track loads or seeks.
   function handleAudioBuffering() {
     const provider = getTrackProvider(current)
-    if (provider?.capabilities.streamingAudio) setAudioLoading(true)
+    if (!provider?.capabilities?.streamingAudio) return
+    setAudioLoading(true)
+    armAudioLoadTimer()
   }
 
   function handleAudioReady() {
+    clearAudioLoadTimer()
     setAudioLoading(false)
     if (liveRef.current?.html5Current) {
       enablePlaybackAudioSession()
@@ -2062,7 +2249,7 @@ export default function App() {
         ? info.durationSec
         : null
       if (nextCurrent !== null || nextDuration !== null) {
-        setYoutubeProgress(old => {
+        youtubeProgressRef.current.update(old => {
           const currentValue = nextCurrent !== null ? nextCurrent : old.current
           const durationValue = nextDuration !== null ? nextDuration : old.duration
           if (durationValue === old.duration && Math.abs(currentValue - old.current) < 0.01) return old
@@ -2121,7 +2308,7 @@ export default function App() {
     const { currentTime, duration } = progressInfo
     const now = Date.now()
     const pending = pendingSeekRef.current
-    setYoutubeProgress(old => {
+    youtubeProgressRef.current.update(old => {
       const nextDuration = typeof duration === 'number' && Number.isFinite(duration) && duration > 0 ? duration : old.duration
       if (pending && now < pending.until) {
         return nextDuration === old.duration ? old : { current: old.current, duration: nextDuration }
@@ -2138,11 +2325,11 @@ export default function App() {
     if (!current || html5Current) return
     const controls = youtubeControlsRef.current
     if (!controls?.seekTo) return
-    const duration = youtubeProgress.duration
+    const duration = youtubeProgressRef.current.getSnapshot().duration
     const number = Number(value)
     if (!Number.isFinite(number)) return
     const target = Math.max(0, Math.min(duration > 0 ? duration : number, number))
-    setYoutubeProgress(old => ({ ...old, current: target }))
+    youtubeProgressRef.current.setCurrent(target)
     pendingSeekRef.current = { until: Date.now() + 1600 }
     if (youtubeSeekTimerRef.current) window.clearTimeout(youtubeSeekTimerRef.current)
     youtubeSeekTimerRef.current = window.setTimeout(() => {
@@ -2224,7 +2411,7 @@ export default function App() {
     if (liveRef.current?.html5Current) markManualSeek()
     try {
       audio.currentTime = value
-      setAudioTime(value)
+      audioProgressRef.current.setCurrent(value)
     } catch (seekError) {
       // Seeking is not available for this file.
     }
@@ -2257,15 +2444,15 @@ export default function App() {
     setVideoVisible(true)
     setYoutubeReady(false)
     setYoutubeError(null)
-    setYoutubeProgress({ current: 0, duration: 0 })
+    youtubeProgressRef.current.reset()
     setYoutubePlaying(false)
     setNowPlayingOpen(false)
     setCurrent(null)
     setAudioPlaying(false)
     setAudioLoading(false)
+    clearAudioLoadTimer()
     setAudioError('')
-    setAudioTime(0)
-    setAudioDuration(0)
+    audioProgressRef.current.reset()
   }
 
   // Songs play directly in the bottom PlayerBar. This opens the full Now
@@ -2281,8 +2468,8 @@ export default function App() {
     setNowPlayingOpen(false)
   }
 
-  const isFavorite = item =>
-    favorites.some(track => track.id === item.id)
+  const isFavorite = useCallback(item =>
+    favorites.some(track => track.id === item.id), [favorites])
 
   // Keep the URL and history state in step with the visible page. Same-URL
   // navigation replaces the entry instead of adding duplicates.
@@ -2464,10 +2651,10 @@ export default function App() {
   }
 
   const activeDetail = detailStack.length ? detailStack[detailStack.length - 1] : null
-  const displayedQueue = current ? [current, ...queue] : queue
+  const displayedQueue = useMemo(() => (current ? [current, ...queue] : queue), [current, queue])
 
   // Real history comes first; curated picks fill the row so it never looks empty.
-  const recentCards = [
+  const recentCards = useMemo(() => [
     ...recent.slice(0, 6).map(item => ({
       key: item.id,
       title: item.title,
@@ -2484,7 +2671,7 @@ export default function App() {
       kind: 'curated',
       query: pick.query,
     })),
-  ].slice(0, 6)
+  ].slice(0, 6), [recent])
 
   function handleRecentPlay(card) {
     if (card.kind === 'recent') {
@@ -2494,23 +2681,41 @@ export default function App() {
     }
   }
 
+  // Stable action wrappers for memoized views. Each wrapper reads the latest
+  // handlers through the ref, so children keep the same props between renders
+  // and skip work they do not need.
+  const actionsRef = useRef(null)
+  if (actionsRef.current === null) actionsRef.current = {}
+  actionsRef.current = {
+    search, play, toggleFavorite, openArtist, openAlbum, changeSource, openHome, openSearch,
+    openStats, updateLibraryView, closeDetail, resolveDetailName, selectFromQueue,
+    createPlaylist, renamePlaylist, deletePlaylist, removeTrackFromPlaylist, addTrackToPlaylist,
+    playPlaylist, playFavorites, playLocalFiles, handleRecentPlay, retryAudio,
+    openSettings: () => { setShowSound(false); setShowSettings(true) },
+    toggleSound: () => { setShowSettings(false); setShowSound(value => !value) },
+    openLibraryLiked: () => openLibrary('liked'),
+    openLibraryNewPlaylist: () => openLibraryPlaylists({ create: true }),
+    openLibraryPlaylist: id => openLibraryPlaylists({ playlistId: id }),
+    submitSearch: () => search(),
+    clearQuery: () => setQuery(''),
+    retrySearch: () => search(searchedQuery || query),
+    clearSearchHistory: () => setSearchHistory([]),
+    retryTrending: () => setTrendingReload(value => value + 1),
+    retryPicked: () => setPickedReload(value => value + 1),
+    moreLikeThis: () => search(picked.seed, { sourceId: DISCOVERY_PROVIDER.id }),
+    closeQueue: () => setShowQueue(false),
+    clearQueue: () => setQueue([]),
+  }
+  const actions = useMemo(() => {
+    const wrapped = {}
+    for (const name of Object.keys(actionsRef.current)) {
+      wrapped[name] = (...args) => actionsRef.current[name]?.(...args)
+    }
+    return wrapped
+  }, [])
+
   const youtubeCurrent = Boolean(current && !html5Current)
   const activeVolume = youtubeCurrent ? youtubeVolume : sound.volume
-  const progress = html5Current
-    ? {
-        current: audioTime,
-        duration: audioDuration,
-        canSeek: Boolean(audioDuration > 0),
-        onSeek: seekAudio,
-      }
-    : youtubeCurrent
-      ? {
-          current: youtubeProgress.current,
-          duration: youtubeProgress.duration,
-          canSeek: youtubeProgress.duration > 0,
-          onSeek: seekYouTube,
-        }
-      : { current: 0, duration: 0, canSeek: false, onSeek: () => {} }
 
   return (
     <div className={showQueue ? 'app-shell afterdark queue-open' : 'app-shell afterdark queue-closed'}>
@@ -2518,44 +2723,45 @@ export default function App() {
         activeTab={activeTab}
         favoritesCount={favorites.length}
         playlists={playlists}
-        onHome={openHome}
-        onSearch={openSearch}
-        onLibrary={() => openLibrary('liked')}
-        onStats={openStats}
-        onPlaylist={term => search(term)}
-        onNewPlaylist={() => openLibraryPlaylists({ create: true })}
-        onOpenPlaylist={id => openLibraryPlaylists({ playlistId: id })}
-        onSettings={() => { setShowSound(false); setShowSettings(true) }}
+        onHome={actions.openHome}
+        onSearch={actions.openSearch}
+        onLibrary={actions.openLibraryLiked}
+        onStats={actions.openStats}
+        onPlaylist={actions.search}
+        onNewPlaylist={actions.openLibraryNewPlaylist}
+        onOpenPlaylist={actions.openLibraryPlaylist}
+        onSettings={actions.openSettings}
       />
 
       <main className="main-panel">
         <TopBar
           query={query}
           onQueryChange={setQuery}
-          onSubmit={() => search()}
-          onClear={() => setQuery('')}
+          onSubmit={actions.submitSearch}
+          onClear={actions.clearQuery}
           searchRef={searchRef}
           showSound={showSound}
-          onToggleSound={() => { setShowSettings(false); setShowSound(value => !value) }}
-          onSettings={() => { setShowSound(false); setShowSettings(true) }}
+          onToggleSound={actions.toggleSound}
+          onSettings={actions.openSettings}
           soundEnabled={sound.enabled}
           apiReady={apiReady}
         />
 
         <div className="content">
+          <Suspense fallback={<div className="status" role="status"><LoaderCircle className="spin" size={18} /> Loading…</div>}>
           {activeDetail?.type === 'artist' ? (
             <ArtistView
               artistId={activeDetail.artistId}
               providerId={activeDetail.providerId}
               initialName={activeDetail.name}
               current={current}
-              onBack={closeDetail}
-              onPlay={play}
-              onToggleFavorite={toggleFavorite}
+              onBack={actions.closeDetail}
+              onPlay={actions.play}
+              onToggleFavorite={actions.toggleFavorite}
               isFavorite={isFavorite}
-              onOpenArtist={openArtist}
-              onOpenAlbum={openAlbum}
-              onResolvedName={resolveDetailName}
+              onOpenArtist={actions.openArtist}
+              onOpenAlbum={actions.openAlbum}
+              onResolvedName={actions.resolveDetailName}
             />
           ) : activeDetail?.type === 'album' ? (
             <AlbumView
@@ -2563,37 +2769,37 @@ export default function App() {
               providerId={activeDetail.providerId}
               initialName={activeDetail.name}
               current={current}
-              onBack={closeDetail}
-              onPlay={play}
-              onToggleFavorite={toggleFavorite}
+              onBack={actions.closeDetail}
+              onPlay={actions.play}
+              onToggleFavorite={actions.toggleFavorite}
               isFavorite={isFavorite}
-              onOpenArtist={openArtist}
-              onResolvedName={resolveDetailName}
+              onOpenArtist={actions.openArtist}
+              onResolvedName={actions.resolveDetailName}
             />
           ) : activeTab === 'Stats' ? (
-            <StatsView listening={listening} storageWarning={listeningSaveError} onExplore={openSearch} />
+            <StatsView listening={listening} storageWarning={listeningSaveError} onExplore={actions.openSearch} />
           ) : activeTab === 'Library' ? (
             <LibraryView
               favorites={favorites}
               playlists={playlists}
               current={current}
               intent={libraryIntent}
-              onViewState={updateLibraryView}
-              onPlay={play}
-              onToggleFavorite={toggleFavorite}
-              onCreatePlaylist={createPlaylist}
-              onRenamePlaylist={renamePlaylist}
-              onDeletePlaylist={deletePlaylist}
-              onRemoveFromPlaylist={removeTrackFromPlaylist}
-              onAddTrackToPlaylist={addTrackToPlaylist}
-              onPlayPlaylist={playPlaylist}
-              onPlayFavorites={playFavorites}
-              onOpenArtist={openArtist}
+              onViewState={actions.updateLibraryView}
+              onPlay={actions.play}
+              onToggleFavorite={actions.toggleFavorite}
+              onCreatePlaylist={actions.createPlaylist}
+              onRenamePlaylist={actions.renamePlaylist}
+              onDeletePlaylist={actions.deletePlaylist}
+              onRemoveFromPlaylist={actions.removeTrackFromPlaylist}
+              onAddTrackToPlaylist={actions.addTrackToPlaylist}
+              onPlayPlaylist={actions.playPlaylist}
+              onPlayFavorites={actions.playFavorites}
+              onOpenArtist={actions.openArtist}
             />
           ) : searchMode || activeTab === 'Search' ? (
             <SearchView
               source={source}
-              onSourceChange={changeSource}
+              onSourceChange={actions.changeSource}
               results={results}
               loading={loading}
               error={error}
@@ -2602,43 +2808,44 @@ export default function App() {
               current={current}
               searchHistory={searchHistory}
               searchedQuery={searchedQuery}
-              onSearch={search}
-              onRetry={errorRetryable ? () => search(searchedQuery || query) : null}
-              onClearHistory={() => setSearchHistory([])}
-              onPlay={play}
-              onToggleFavorite={toggleFavorite}
+              onSearch={actions.search}
+              onRetry={errorRetryable ? actions.retrySearch : null}
+              onClearHistory={actions.clearSearchHistory}
+              onPlay={actions.play}
+              onToggleFavorite={actions.toggleFavorite}
               isFavorite={isFavorite}
-              onLocalFiles={playLocalFiles}
+              onLocalFiles={actions.playLocalFiles}
               starterSearches={STARTER_SEARCHES}
               artists={searchArtists}
               albums={searchAlbums}
-              onOpenArtist={openArtist}
-              onOpenAlbum={openAlbum}
+              onOpenArtist={actions.openArtist}
+              onOpenAlbum={actions.openAlbum}
               localTracks={localLibrary}
               localLoading={localLoading}
               nativeBackgroundMode={NATIVE_BACKGROUND_AUDIO}
             />
           ) : (
             <HomeView
-              onSearch={search}
-              onExplore={openSearch}
+              onSearch={actions.search}
+              onExplore={actions.openSearch}
               recentCards={recentCards}
-              onRecentPlay={handleRecentPlay}
+              onRecentPlay={actions.handleRecentPlay}
               recentIsPersonal={recent.length > 0}
               trending={trending}
               trendingChart={trendingChart}
               onTrendingChart={setTrendingChart}
-              onRetryTrending={() => setTrendingReload(value => value + 1)}
+              onRetryTrending={actions.retryTrending}
               picked={picked}
-              onMoreLikeThis={() => search(picked.seed, { sourceId: DISCOVERY_PROVIDER.id })}
-              onRetryPicked={() => setPickedReload(value => value + 1)}
-              onPlay={play}
-              onToggleFavorite={toggleFavorite}
+              onMoreLikeThis={actions.moreLikeThis}
+              onRetryPicked={actions.retryPicked}
+              onPlay={actions.play}
+              onToggleFavorite={actions.toggleFavorite}
               isFavorite={isFavorite}
               current={current}
-              onOpenArtist={openArtist}
+              onOpenArtist={actions.openArtist}
             />
           )}
+          </Suspense>
         </div>
       </main>
 
@@ -2646,9 +2853,9 @@ export default function App() {
         <QueuePanel
           items={displayedQueue}
           current={current}
-          onClose={() => setShowQueue(false)}
-          onSelect={selectFromQueue}
-          onClear={() => setQueue([])}
+          onClose={actions.closeQueue}
+          onSelect={actions.selectFromQueue}
+          onClear={actions.clearQueue}
           canClear={queue.length > 0}
         />
       )}
@@ -2660,6 +2867,7 @@ export default function App() {
       )}
 
       {showSound && (
+        <Suspense fallback={null}>
         <SoundEnginePanel
           sound={sound}
           activePresetName={activePresetName}
@@ -2672,15 +2880,17 @@ export default function App() {
           onClarity={changeClarity}
           onVolume={changeVolume}
           onReset={resetSound}
-          onLocalFiles={playLocalFiles}
+          onLocalFiles={actions.playLocalFiles}
           currentSourceName={currentSourceName}
           engineAppliesToCurrent={engineAppliesToCurrent}
           nativeBackgroundMode={NATIVE_BACKGROUND_AUDIO}
           soundEngineBypassed={soundEngineBypassed}
         />
+        </Suspense>
       )}
 
       {showSettings && (
+        <Suspense fallback={null}>
         <SettingsPanel
           themeId={themeId}
           onSelectTheme={setThemeId}
@@ -2708,6 +2918,7 @@ export default function App() {
           showInstallAction={installReady && !standalone}
           onInstallApp={installApp}
         />
+        </Suspense>
       )}
 
       <PlayerStage
@@ -2723,7 +2934,10 @@ export default function App() {
         soundEngineBypassed={soundEngineBypassed}
         audioError={audioError}
         audioRef={audioRef}
-        progress={progress}
+        progressStore={audioProgressRef.current}
+        youtubeProgressStore={youtubeProgressRef.current}
+        onSeekAudio={seekAudio}
+        onSeekYouTube={seekYouTube}
         playback={playback}
         nowPlayingOpen={nowPlayingOpen}
         onCloseNowPlaying={closeNowPlaying}
@@ -2754,6 +2968,7 @@ export default function App() {
         onNext={next}
         streamBlocked={streamBlocked}
         onPlayEmbedded={playInEmbedded}
+        onRetryAudio={actions.retryAudio}
       />
 
       {toast && <div className="player-toast" role="status">{toast}</div>}
@@ -2780,7 +2995,10 @@ export default function App() {
         activePresetName={activePresetName}
         volume={activeVolume}
         onVolume={handleVolumeChange}
-        progress={progress}
+        progressStore={audioProgressRef.current}
+        youtubeProgressStore={youtubeProgressRef.current}
+        onSeekAudio={seekAudio}
+        onSeekYouTube={seekYouTube}
         showQueue={showQueue}
         onToggleQueue={() => setShowQueue(value => !value)}
         onExpand={expandPlayer}
@@ -2791,10 +3009,11 @@ export default function App() {
         audioError={audioError}
         streamBlocked={streamBlocked}
         onPlayEmbedded={playInEmbedded}
+        onRetryAudio={actions.retryAudio}
         onClosePlayer={closeStage}
         playlists={playlists}
         onAddToPlaylist={addTrackToPlaylist}
-        onCreatePlaylist={createPlaylist}
+        onCreatePlaylist={actions.createPlaylist}
         playback={playback}
         sleepTimer={sleepTimer}
         sleepRemainingMs={sleepRemainingMs}

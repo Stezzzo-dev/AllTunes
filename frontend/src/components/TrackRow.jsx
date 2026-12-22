@@ -1,5 +1,7 @@
+import { memo } from 'react'
 import { Play, Heart, ExternalLink, X } from 'lucide-react'
 import { getTrackProvider } from '../providers/index.js'
+import Artwork from './Artwork.jsx'
 
 function formatDuration(seconds) {
   const value = Number(seconds)
@@ -9,7 +11,7 @@ function formatDuration(seconds) {
   return `${minutes}:${String(total % 60).padStart(2, '0')}`
 }
 
-export default function TrackRow({ item, index, current, onPlay, onFavorite, liked, onRemove, onOpenArtist }) {
+function TrackRow({ item, index, current, onPlay, onFavorite, liked, onRemove, onOpenArtist }) {
   const isCurrent = current?.id === item.id
   const rowClass = `track-row${isCurrent ? ' is-playing' : ''}${onRemove ? ' has-remove' : ''}`
   const provider = getTrackProvider(item)
@@ -36,9 +38,11 @@ export default function TrackRow({ item, index, current, onPlay, onFavorite, lik
 
       <div className="track-main">
         <button type="button" className="track-cover" onClick={onPlay} aria-label={playLabel} tabIndex={-1}>
-          {item.thumbnail
-            ? <img src={item.thumbnail} alt="" loading="lazy" />
-            : <span className="track-art-fallback" aria-hidden="true">♪</span>}
+          <Artwork
+            src={item.thumbnail}
+            alt=""
+            fallback={<span className="track-art-fallback" aria-hidden="true">♪</span>}
+          />
         </button>
         <span className="track-text">
           <button type="button" className="track-title" onClick={onPlay} title={item.title}>{item.title}</button>
@@ -92,3 +96,5 @@ export default function TrackRow({ item, index, current, onPlay, onFavorite, lik
     </div>
   )
 }
+
+export default memo(TrackRow)

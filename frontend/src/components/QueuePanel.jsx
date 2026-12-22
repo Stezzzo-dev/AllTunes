@@ -1,6 +1,8 @@
+import { memo } from 'react'
 import { X, MoreVertical, Music2, Pause } from 'lucide-react'
+import Artwork from './Artwork.jsx'
 
-export default function QueuePanel({ items, current, onClose, onSelect, onClear, canClear }) {
+function QueuePanel({ items, current, onClose, onSelect, onClear, canClear }) {
   return (
     <aside className="queue-panel" aria-label="Play queue">
       <div className="queue-head">
@@ -35,9 +37,11 @@ export default function QueuePanel({ items, current, onClose, onSelect, onClear,
                 title={`Play ${item.title}`}
               >
                 <span className="queue-cover">
-                  {item.thumbnail
-                    ? <img src={item.thumbnail} alt="" loading="lazy" />
-                    : <span className="queue-cover-fallback"><Music2 size={18} /></span>}
+                  <Artwork
+                    src={item.thumbnail}
+                    alt=""
+                    fallback={<span className="queue-cover-fallback"><Music2 size={18} /></span>}
+                  />
                   {isCurrent && (
                     <span className="queue-playing" aria-hidden="true"><Pause size={11} fill="currentColor" /></span>
                   )}
@@ -54,3 +58,5 @@ export default function QueuePanel({ items, current, onClose, onSelect, onClear,
     </aside>
   )
 }
+
+export default memo(QueuePanel)

@@ -1,11 +1,13 @@
+import { memo } from 'react'
 import { Compass, Search, Upload, LoaderCircle, Music2, MonitorPlay, Play, Disc3, AudioLines } from 'lucide-react'
 import { PROVIDERS, PROVIDER_ORDER, DEFAULT_SEARCH_PROVIDER } from '../providers/index.js'
 import TrackRow from './TrackRow.jsx'
 import LocalFilePicker from './LocalFilePicker.jsx'
+import Artwork from './Artwork.jsx'
 
 const SOURCE_ICONS = { video: MonitorPlay, upload: Upload, ytmusic: AudioLines }
 
-export default function SearchView({
+function SearchView({
   source,
   onSourceChange,
   results,
@@ -215,7 +217,7 @@ export default function SearchView({
                           title={`Open ${artist.name}`}
                         >
                           <span className="artist-avatar">
-                            {artist.avatar ? <img src={artist.avatar} alt="" loading="lazy" /> : <Music2 size={20} />}
+                            <Artwork src={artist.avatar} alt="" fallback={<Music2 size={20} />} />
                           </span>
                           <span className="artist-copy">
                             <b>{artist.name}</b>
@@ -246,7 +248,7 @@ export default function SearchView({
                           title={`Open ${album.name}`}
                         >
                           <span className="collection-art">
-                            {album.thumbnail ? <img src={album.thumbnail} alt="" loading="lazy" /> : <Disc3 size={24} />}
+                            <Artwork src={album.thumbnail} alt="" fallback={<Disc3 size={24} />} />
                           </span>
                           <span className="collection-copy">
                             <b>{album.name}</b>
@@ -315,3 +317,5 @@ export default function SearchView({
     </section>
   )
 }
+
+export default memo(SearchView)

@@ -1,8 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { X, Music2, RotateCw, Maximize2, Minimize2, MonitorPlay, SkipBack, SkipForward, LoaderCircle, MicVocal, Info } from 'lucide-react'
-import YouTubePlayer from './YouTubePlayer.jsx'
-import LyricsPanel from './LyricsPanel.jsx'
 import PlaybackInfo from './PlaybackInfo.jsx'
+import { useProgress } from '../audio/progressStore.js'
+
+// The embedded player and lyrics load only when they are used.
+const YouTubePlayer = lazy(() => import('./YouTubePlayer.jsx'))
+const LyricsPanel = lazy(() => import('./LyricsPanel.jsx'))
 
 export default function PlayerStage({
   stageRef,
@@ -19,7 +22,10 @@ export default function PlayerStage({
   audioError,
   audioLoading,
   audioRef,
-  progress,
+  progressStore,
+  youtubeProgressStore,
+  onSeekAudio,
+  onSeekYouTube,
   playback,
   onCloseNowPlaying,
   onAudioPlay,
@@ -48,6 +54,7 @@ export default function PlayerStage({
   onNext,
   streamBlocked = false,
   onPlayEmbedded = null,
+  onRetryAudio = null,
 }) {
   const [reloadKey, setReloadKey] = useState(0)
   const [showLyrics, setShowLyrics] = useState(false)
@@ -55,6 +62,14 @@ export default function PlayerStage({
   const backBtnRef = useRef(null)
   const closeBtnRef = useRef(null)
   const isFull = Boolean(current && !html5Current && videoMode === 'full')
+  const audioProgress = useProgress(progressStore)
+  const youtubeProgress = useProgress(youtubeProgressStore)
+  const youtubeCurrent = Boolean(current && !html5Current)
+  const progress = html5Current
+    ? { current: audioProgress.current, duration: audioProgress.duration, canSeek: audioProgress.duration > 0, onSeek: onSeekAudio }
+    : youtubeCurrent
+      ? { current: youtubeProgress.current, duration: youtubeProgress.duration, canSeek: youtubeProgress.duration > 0, onSeek: onSeekYouTube }
+      : { current: 0, duration: 0, canSeek: false }
 
   // When the full-screen video view opens, move focus to its clear exit.
   useEffect(() => {
@@ -104,14 +119,21 @@ export default function PlayerStage({
   if (!current) return null
 
   const lyricsPanel = showLyrics ? (
-    <LyricsPanel
-      track={current}
-      provider={provider}
-      currentTime={progress?.current || 0}
-      duration={progress?.duration || 0}
-      canSeek={Boolean(progress?.canSeek)}
-      onSeek={progress?.onSeek}
-    />
+    <Suspense fallback={
+      <p className="video-status" role="status">
+        <LoaderCircle className="spin" size={13} />
+        <span>Loading lyrics…</span>
+      </p>
+    }>
+      <LyricsPanel
+        track={current}
+        provider={provider}
+        currentTime={progress?.current || 0}
+        duration={progress?.duration || 0}
+        canSeek={Boolean(progress?.canSeek)}
+        onSeek={progress?.onSeek}
+      />
+    </Suspense>
   ) : null
 
   const infoPanel = showInfo ? (
@@ -223,15 +245,24 @@ export default function PlayerStage({
             </p>
           )}
           {audioError && <p className="engine-warning" role="alert">{audioError}</p>}
-          {streamBlocked && onPlayEmbedded && (
+          {(streamBlocked || Boolean(audioError)) && (onPlayEmbedded || onRetryAudio) && (
             <div className="stream-fallback" role="group" aria-label="Stream fallback">
-              <button type="button" className="library-action primary" onClick={() => onPlayEmbedded(current)}>
-                <MonitorPlay size={15} /> Play in video player
-              </button>
-              <p className="sound-note">
-                The video player plays the same item as an embedded video. Some videos block playback in embedded
-                players; the player shows its own message when that happens.
-              </p>
+              {audioError && onRetryAudio && (
+                <button type="button" className="library-action" onClick={onRetryAudio}>
+                  <RotateCw size={15} /> Retry audio
+                </button>
+              )}
+              {streamBlocked && onPlayEmbedded && (
+                <button type="button" className="library-action primary" onClick={() => onPlayEmbedded(current)}>
+                  <MonitorPlay size={15} /> Play in video player
+                </button>
+              )}
+              {streamBlocked && (
+                <p className="sound-note">
+                  The video player plays the same item as an embedded video. Some videos block playback in embedded
+                  players; the player shows its own message when that happens.
+                </p>
+              )}
             </div>
           )}
           {lyricsPanel}
@@ -316,19 +347,26 @@ export default function PlayerStage({
       )}
 
       <div className="yt-player-area">
-        <YouTubePlayer
-          videoId={current.id}
-          title={current.title}
-          reloadKey={reloadKey}
-          playToken={playToken}
-          controlsRef={youtubeControlsRef}
-          volume={youtubeVolume}
-          visible={videoVisible}
-          onState={onYouTubeState}
-          onError={onYouTubeError}
-          onProgress={onYouTubeProgress}
-          onReady={onYouTubeReady}
-        />
+        <Suspense fallback={
+          <p className="video-status" role="status">
+            <LoaderCircle className="spin" size={13} />
+            <span>Loading video player…</span>
+          </p>
+        }>
+          <YouTubePlayer
+            videoId={current.id}
+            title={current.title}
+            reloadKey={reloadKey}
+            playToken={playToken}
+            controlsRef={youtubeControlsRef}
+            volume={youtubeVolume}
+            visible={videoVisible}
+            onState={onYouTubeState}
+            onError={onYouTubeError}
+            onProgress={onYouTubeProgress}
+            onReady={onYouTubeReady}
+          />
+        </Suspense>
       </div>
 
       <p className="yt-attribution">

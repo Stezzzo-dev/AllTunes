@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react'
+import { memo, useEffect, useState } from 'react'
 import { ArrowLeft, Play, ExternalLink, Music2, Disc3, Users, LoaderCircle } from 'lucide-react'
 import { getProvider } from '../providers/index.js'
 import TrackRow from './TrackRow.jsx'
+import Artwork from './Artwork.jsx'
 
 function formatFollowers(count) {
   if (count >= 1000000) return `${(count / 1000000).toFixed(1).replace(/\.0$/, '')}M`
@@ -9,7 +10,7 @@ function formatFollowers(count) {
   return String(count)
 }
 
-export default function ArtistView({
+function ArtistView({
   artistId,
   providerId = 'ytmusic',
   initialName = '',
@@ -128,7 +129,7 @@ export default function ArtistView({
         <>
           <header className="detail-hero">
             <span className="detail-avatar">
-              {artist.avatar ? <img src={artist.avatar} alt="" /> : <Music2 size={34} />}
+              <Artwork src={artist.avatar} alt="" loading="eager" fallback={<Music2 size={34} />} />
             </span>
             <div className="detail-copy">
               <p className="eyebrow">Artist</p>
@@ -180,7 +181,7 @@ export default function ArtistView({
                     title={`Open ${item.name}`}
                   >
                     <span className="collection-art">
-                      {item.thumbnail ? <img src={item.thumbnail} alt="" loading="lazy" /> : <Disc3 size={26} />}
+                      <Artwork src={item.thumbnail} alt="" fallback={<Disc3 size={26} />} />
                     </span>
                     <span className="collection-copy">
                       <b>{item.name}</b>
@@ -221,3 +222,5 @@ export default function ArtistView({
     </section>
   )
 }
+
+export default memo(ArtistView)

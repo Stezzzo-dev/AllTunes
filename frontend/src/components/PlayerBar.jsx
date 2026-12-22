@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   Heart, MoreHorizontal, Shuffle, SkipBack, Play, Pause, SkipForward, Repeat2,
-  Volume2, ListMusic, Maximize2, MonitorPlay, ExternalLink, Disc3, Headphones, Music2, X, ListPlus, Moon, ArrowLeft
+  Volume2, ListMusic, Maximize2, MonitorPlay, ExternalLink, Disc3, Headphones, Music2, X, ListPlus, Moon, ArrowLeft, RotateCw
 } from 'lucide-react'
 import PlaylistPicker from './PlaylistPicker.jsx'
 import SleepTimerOptions from './SleepTimerOptions.jsx'
+import Artwork from './Artwork.jsx'
+import { useProgress } from '../audio/progressStore.js'
 import { formatSleepRemaining, speedLabel } from '../data/playback.js'
 
 function formatTime(seconds) {
@@ -38,7 +40,10 @@ export default function PlayerBar({
   activePresetName,
   volume,
   onVolume,
-  progress,
+  progressStore,
+  youtubeProgressStore,
+  onSeekAudio,
+  onSeekYouTube,
   showQueue,
   onToggleQueue,
   onExpand,
@@ -49,6 +54,7 @@ export default function PlayerBar({
   audioError = '',
   streamBlocked = false,
   onPlayEmbedded = null,
+  onRetryAudio = null,
   onClosePlayer,
   playlists,
   onAddToPlaylist,
@@ -100,8 +106,18 @@ export default function PlayerBar({
       document.removeEventListener('keydown', handleKeyDown)
     }
   }, [menuOpen])
-  const duration = Number.isFinite(progress.duration) && progress.duration > 0 ? progress.duration : 0
-  const elapsed = Math.min(Math.max(progress.current || 0, 0), duration)
+  // Subscribe only this bar to playback position. The root app and the track
+  // lists stay idle while the song advances.
+  const audioProgress = useProgress(progressStore)
+  const youtubeProgress = useProgress(youtubeProgressStore)
+  const youtubeCurrent = Boolean(current && !html5Current)
+  const activeProgress = html5Current
+    ? { current: audioProgress.current, duration: audioProgress.duration, canSeek: audioProgress.duration > 0, onSeek: onSeekAudio }
+    : youtubeCurrent
+      ? { current: youtubeProgress.current, duration: youtubeProgress.duration, canSeek: youtubeProgress.duration > 0, onSeek: onSeekYouTube }
+      : { current: 0, duration: 0, canSeek: false, onSeek: () => {} }
+  const duration = Number.isFinite(activeProgress.duration) && activeProgress.duration > 0 ? activeProgress.duration : 0
+  const elapsed = Math.min(Math.max(activeProgress.current || 0, 0), duration)
   const percent = duration > 0 ? Math.min(100, (elapsed / duration) * 100) : 0
 
   const providerName = provider?.name || 'Native audio'
@@ -149,9 +165,14 @@ export default function PlayerBar({
         {current ? (
           <>
             <button type="button" className="now-art-btn" onClick={onMore} title={nowPlayingLabel} aria-label={nowPlayingLabel}>
-              {current.thumbnail
-                ? <img className="now-thumb" src={current.thumbnail} alt="" />
-                : <span className="empty-cover"><Music2 size={24} /></span>}
+              <Artwork
+                className="now-thumb"
+                src={current.thumbnail}
+                alt=""
+                loading="eager"
+                fetchPriority="high"
+                fallback={<span className="empty-cover"><Music2 size={24} /></span>}
+              />
             </button>
             <button type="button" className="now-meta now-meta-btn" onClick={onMore} title={nowPlayingLabel}>
               <b title={current.title}>{current.title}</b>
@@ -287,7 +308,7 @@ export default function PlayerBar({
             className="progress-slider"
             type="range"
             aria-label="Playback progress"
-            title={progress.canSeek
+            title={activeProgress.canSeek
               ? (html5Current
                   ? (streaming ? 'Seek in this track' : 'Seek in this audio file')
                   : 'Seek in this video')
@@ -298,9 +319,9 @@ export default function PlayerBar({
             max={duration > 0 ? duration : 1}
             step="0.1"
             value={elapsed}
-            disabled={!progress.canSeek}
+            disabled={!activeProgress.canSeek}
             style={{ '--fill': `${percent}%` }}
-            onChange={event => progress.onSeek(Number(event.target.value))}
+            onChange={event => activeProgress.onSeek?.(Number(event.target.value))}
           />
           <span className="time-label">{formatTime(duration)}</span>
         </div>
@@ -343,6 +364,18 @@ export default function PlayerBar({
             onClick={onShowVideo}
           >
             <MonitorPlay size={19} />
+          </button>
+        )}
+        {current && html5Current && audioError && onRetryAudio && (
+          <button
+            type="button"
+            title="Retry audio"
+            aria-label="Retry audio"
+            className="soft-control player-retry-btn"
+            onClick={onRetryAudio}
+          >
+            <RotateCw size={19} />
+            <span>Retry</span>
           </button>
         )}
         {current && html5Current && streamBlocked && onPlayEmbedded && (

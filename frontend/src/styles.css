@@ -1719,6 +1719,8 @@ a { color: inherit; text-decoration: none; }
 .player-extra a:hover { color: var(--accent-primary-strong); background: rgba(255, 255, 255, 0.06); }
 .player-fallback-btn { color: var(--accent-primary-strong); }
 .player-fallback-btn span { display: none; }
+.player-retry-btn { color: var(--danger-text); }
+.player-retry-btn span { display: none; }
 
 .player-toast {
   position: fixed;
@@ -3199,6 +3201,9 @@ a { color: inherit; text-decoration: none; }
   .player-controls .soft-control:first-child,
   .player-controls .soft-control:last-child { display: none; }
   .big-play { width: 38px; height: 38px; }
+  /* Keep thumb-friendly hit areas on phones without making the icons larger. */
+  .player-bar .soft-control,
+  .player-bar .more-btn { min-width: 36px; min-height: 36px; }
   .player-toast { bottom: calc(var(--player-h) + 72px); }
   .progress-row { position: absolute; top: 0; left: 0; right: 0; max-width: none; gap: 0; }
   .time-label { display: none; }

@@ -34,6 +34,7 @@ import { createListeningTracker } from '../src/analytics/tracker.js'
 import { createEmptyListening } from '../src/analytics/store.js'
 import { setAudioElementGain } from '../src/audio/SoundEngine.js'
 import { detectIOS, detectStandalone, enablePlaybackAudioSession, isLoopWrapSeek } from '../src/audio/platform.js'
+import { createProgressStore } from '../src/audio/progressStore.js'
 import { buildMediaMetadata, createMediaSessionController, DEFAULT_ARTWORK_PATH } from '../src/audio/mediaSession.js'
 import {
   DEFAULT_SEARCH_PROVIDER,
@@ -811,6 +812,76 @@ test('Media Session controller registers, refreshes, and clears controls', () =>
   })
 })
 
+test('progress store notifies only subscribers when values change', () => {
+  const store = createProgressStore()
+  let calls = 0
+  const off = store.subscribe(() => { calls += 1 })
+  assert.deepEqual(store.getSnapshot(), { current: 0, duration: 0 })
+  store.setCurrent(12.5)
+  assert.deepEqual(store.getSnapshot(), { current: 12.5, duration: 0 })
+  assert.equal(calls, 1)
+  store.setCurrent(12.5)
+  assert.equal(calls, 1, 'same value does not notify')
+  store.setDuration(210)
+  assert.deepEqual(store.getSnapshot(), { current: 12.5, duration: 210 })
+  assert.equal(calls, 2)
+  store.setCurrent(Number.NaN)
+  store.setDuration(-5)
+  assert.deepEqual(store.getSnapshot(), { current: 12.5, duration: 210 }, 'invalid values keep the last good value')
+  assert.equal(calls, 2)
+  store.update(old => (Math.abs(old.current - 13) < 0.05 ? old : { ...old, current: 13 }))
+  assert.equal(store.getSnapshot().current, 13)
+  const before = calls
+  store.update(old => old)
+  assert.equal(calls, before, 'a no-op updater does not notify')
+  // A broken subscriber must not stop other subscribers or throw.
+  const offBroken = store.subscribe(() => { throw new Error('boom') })
+  let second = 0
+  const offSecond = store.subscribe(() => { second += 1 })
+  assert.doesNotThrow(() => store.setCurrent(20))
+  assert.equal(second, 1)
+  off()
+  offBroken()
+  offSecond()
+  assert.equal(store.listenerCount, 0)
+  store.reset()
+  assert.deepEqual(store.getSnapshot(), { current: 0, duration: 0 })
+})
+
+test('playback progress stays out of the root app and secondary views load on demand', () => {
+  const app = readFileSync(fileURLToPath(new URL('../src/App.jsx', import.meta.url)), 'utf8')
+  const bar = readFileSync(fileURLToPath(new URL('../src/components/PlayerBar.jsx', import.meta.url)), 'utf8')
+  const stage = readFileSync(fileURLToPath(new URL('../src/components/PlayerStage.jsx', import.meta.url)), 'utf8')
+  const artwork = readFileSync(fileURLToPath(new URL('../src/components/Artwork.jsx', import.meta.url)), 'utf8')
+  const css = readFileSync(fileURLToPath(new URL('../src/styles.css', import.meta.url)), 'utf8')
+
+  // Four time updates per second must not re-render the app and its lists.
+  assert.match(app, /createProgressStore\(\)/)
+  assert.match(app, /progressStore=\{audioProgressRef\.current\}/)
+  assert.match(app, /youtubeProgressStore=\{youtubeProgressRef\.current\}/)
+  assert.doesNotMatch(app, /setAudioTime|setAudioDuration|setYoutubeProgress/)
+  assert.match(bar, /useProgress\(progressStore\)/)
+  assert.match(bar, /useProgress\(youtubeProgressStore\)/)
+  assert.match(stage, /useProgress\(progressStore\)/)
+
+  // Secondary views are split out of the first bundle and prefetched when idle.
+  assert.match(app, /const LibraryView = lazy\(loadLibraryView\)/)
+  assert.match(app, /const SettingsPanel = lazy\(loadSettingsPanel\)/)
+  assert.match(app, /requestIdleCallback\(load/)
+  assert.match(app, /<Suspense fallback=\{<div className="status" role="status">/)
+  assert.match(stage, /lazy\(\(\) => import\('\.\/YouTubePlayer\.jsx'\)\)/)
+  assert.match(stage, /lazy\(\(\) => import\('\.\/LyricsPanel\.jsx'\)\)/)
+
+  // Stream errors have a retry control and artwork has a graceful fallback.
+  assert.match(bar, /aria-label="Retry audio"/)
+  assert.match(stage, /Retry audio/)
+  assert.match(app, /function retryAudio\(\)/)
+  assert.match(app, /armAudioLoadTimer\(\)/)
+  assert.match(css, /\.player-retry-btn/)
+  assert.match(artwork, /onError=\{\(\) => setFailed\(true\)\}/)
+  assert.match(artwork, /if \(!src \|\| failed\) return fallback/)
+})
+
 test('native songs keep one audio element and open Now Playing only on demand', () => {
   const stage = readFileSync(fileURLToPath(new URL('../src/components/PlayerStage.jsx', import.meta.url)), 'utf8')
   const app = readFileSync(fileURLToPath(new URL('../src/App.jsx', import.meta.url)), 'utf8')
@@ -870,8 +941,11 @@ test('PWA manifest, icons, and service worker are wired for iPhone', () => {
   assert.match(html, /name="apple-mobile-web-app-capable" content="yes"/)
   assert.match(html, /rel="apple-touch-icon" sizes="180x180" href="\/icons\/apple-touch-icon\.png"/)
   assert.match(html, /viewport-fit=cover/)
+  assert.match(html, /rel="preconnect" href="https:\/\/yt3\.googleusercontent\.com"/)
 
-  assert.match(sw, /alltunes-shell-v1/)
+  assert.match(sw, /alltunes-shell-v2/)
+  assert.match(sw, /asset-manifest\.json/)
+  assert.match(sw, /manifestResponse\.ok/)
   assert.match(sw, /url\.pathname\.startsWith\('\/api\/'\)/)
   assert.match(sw, /request\.headers\.has\('range'\)/)
   assert.match(sw, /request\.destination === 'audio'/)
@@ -1144,6 +1218,10 @@ test('website metadata, social preview, and production hosting are wired', () =>
     'RENDER_EXTERNAL_URL',
     'application/manifest+json',
     'def serve_frontend(',
+    '_player_auth_headers(',
+    '_TimeoutSession(',
+    'class _ResponseCache',
+    'requests_session=session',
   ]) {
     assert.ok(server.includes(snippet), `backend/app.py has ${snippet}`)
   }
@@ -1177,6 +1255,16 @@ test('production build keeps __PAGE_URL__ for Flask deep-link metadata', () => {
     assert.ok(built.includes('<meta property="og:url" content="__PAGE_URL__" />'), 'og:url stays for Flask')
     assert.ok(built.includes('"url": "__PAGE_URL__"'), 'JSON-LD URL stays for Flask')
     assert.equal(built.includes('href="https://tunes.example/"'), false, 'deep links are not frozen to the root URL')
+    // The build lists every hashed asset (including lazy chunks) so the service
+    // worker can cache them for offline use.
+    const manifest = JSON.parse(readFileSync(`${outDir}/asset-manifest.json`, 'utf8'))
+    assert.ok(Array.isArray(manifest) && manifest.length >= 2, 'asset manifest lists build files')
+    for (const file of manifest) {
+      assert.match(file, /^assets\//)
+      assert.equal(existsSync(`${outDir}/${file}`), true, `${file} exists in the build`)
+    }
+    assert.ok(manifest.some(file => file.startsWith('assets/LibraryView-')), 'lazy LibraryView chunk is listed')
+    assert.ok(manifest.some(file => file.startsWith('assets/YouTubePlayer-')), 'lazy YouTubePlayer chunk is listed')
   } finally {
     rmSync(outDir, { recursive: true, force: true })
   }

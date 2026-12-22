@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import {
   Heart, ListMusic, Play, Plus, X, Trash2, Pencil, ArrowLeft, Search, ChevronRight, Music2
 } from 'lucide-react'
 import TrackRow from './TrackRow.jsx'
+import Artwork from './Artwork.jsx'
 
 const TABS = ['liked', 'playlists']
 
@@ -10,7 +11,7 @@ function countLabel(count, singular = 'track', plural = 'tracks') {
   return `${count} ${count === 1 ? singular : plural}`
 }
 
-export default function LibraryView({
+function LibraryView({
   favorites,
   playlists,
   current,
@@ -280,9 +281,11 @@ export default function LibraryView({
                 <div className="playlist-card" key={playlist.id}>
                   <button type="button" className="playlist-card-open" onClick={() => openPlaylist(playlist.id)} title={`Open ${playlist.name}`}>
                     <span className="playlist-card-art" aria-hidden="true">
-                      {playlist.tracks[0]?.thumbnail
-                        ? <img src={playlist.tracks[0].thumbnail} alt="" loading="lazy" />
-                        : <ListMusic size={22} />}
+                      <Artwork
+                        src={playlist.tracks[0]?.thumbnail}
+                        alt=""
+                        fallback={<ListMusic size={22} />}
+                      />
                     </span>
                     <span className="playlist-card-copy">
                       <b>{playlist.name}</b>
@@ -412,9 +415,11 @@ export default function LibraryView({
               <div className="pick-list">
                 {favoriteCandidates.map(item => (
                   <div className="pick-row" key={item.id}>
-                    {item.thumbnail
-                      ? <img src={item.thumbnail} alt="" loading="lazy" />
-                      : <span className="pick-art-fallback" aria-hidden="true"><Music2 size={16} /></span>}
+                    <Artwork
+                      src={item.thumbnail}
+                      alt=""
+                      fallback={<span className="pick-art-fallback" aria-hidden="true"><Music2 size={16} /></span>}
+                    />
                     <span className="pick-copy"><b>{item.title}</b><small>{item.channel}</small></span>
                     <button type="button" className="library-action" onClick={() => onAddTrackToPlaylist(selected.id, item)}>
                       <Plus size={14} /> Add
@@ -433,3 +438,5 @@ export default function LibraryView({
     </section>
   )
 }
+
+export default memo(LibraryView)

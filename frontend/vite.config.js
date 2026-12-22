@@ -34,6 +34,25 @@ export function allTunesSiteUrlPlugin(configured) {
   }
 }
 
+// Write a small list of every hashed build asset (including lazy-loaded
+// chunks) so the service worker can precache them for offline use.
+export function allTunesAssetManifestPlugin() {
+  return {
+    name: 'alltunes-asset-manifest',
+    apply: 'build',
+    generateBundle(_options, bundle) {
+      const files = Object.keys(bundle)
+        .filter(name => name.startsWith('assets/') && /\.(?:js|css|woff2)$/.test(name))
+        .sort()
+      this.emitFile({
+        type: 'asset',
+        fileName: 'asset-manifest.json',
+        source: JSON.stringify(files),
+      })
+    },
+  }
+}
+
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '')
   const configured = String(
@@ -41,7 +60,7 @@ export default defineConfig(({ mode }) => {
   ).trim().replace(/\/+$/, '')
 
   return {
-    plugins: [react(), allTunesSiteUrlPlugin(configured)],
+    plugins: [react(), allTunesSiteUrlPlugin(configured), allTunesAssetManifestPlugin()],
     server: { port: 5173, proxy: apiProxy },
     preview: { port: 4173, proxy: apiProxy },
   }

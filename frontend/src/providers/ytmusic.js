@@ -105,16 +105,38 @@ function mapCollection(raw) {
   }
 }
 
-async function requestYtMusic(path, { signal, fallbackMessage = 'Request failed.' } = {}) {
+const REQUEST_TIMEOUT_MS = 20000
+
+async function requestYtMusic(path, { signal, fallbackMessage = 'Request failed.', timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+  // A slow or stuck request must not leave a loading state forever. The
+  // timeout aborts only this request; a caller abort still reports AbortError
+  // so an older search never replaces a newer one.
+  const controller = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
+  const forwardAbort = () => controller.abort()
+  if (signal) {
+    if (signal.aborted) controller.abort()
+    else signal.addEventListener('abort', forwardAbort, { once: true })
+  }
   let response
   try {
     response = await fetch(`${BACKEND_API_BASE}${path}`, {
-      signal,
+      signal: controller.signal,
       headers: { Accept: 'application/json' },
     })
   } catch (error) {
-    if (error?.name === 'AbortError') throw error
+    if (error?.name === 'AbortError') {
+      if (timedOut) throw new Error('The music service took too long to answer. Check your connection and try again.')
+      throw error
+    }
     throw new Error('Could not reach the AllTunes backend. Check that the AllTunes backend is running and reachable, then try again.')
+  } finally {
+    clearTimeout(timer)
+    if (signal) signal.removeEventListener('abort', forwardAbort)
   }
 
   let data = {}

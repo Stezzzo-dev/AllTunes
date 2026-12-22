@@ -3,7 +3,7 @@
 // offline message. It never intercepts API calls, audio/video requests or
 // cross-origin requests. Range requests stay untouched so stream seeking works.
 
-const CACHE_NAME = 'alltunes-shell-v1'
+const CACHE_NAME = 'alltunes-shell-v2'
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -15,17 +15,31 @@ const APP_SHELL = [
   '/icons/icon-maskable-512.png',
 ]
 
-// Cache the hashed JS/CSS files referenced by the current index.html so the
-// installed app can still open when the device is offline after the first visit.
+// Cache the hashed JS/CSS files referenced by the current index.html and the
+// build's asset manifest (which includes lazy-loaded chunks) so the installed
+// app can still open every view when the device is offline after a first visit.
 async function precacheBuildAssets() {
   try {
     const response = await fetch('/index.html', { cache: 'no-store' })
     if (!response.ok) return
     const html = await response.text()
-    const assets = Array.from(html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g), match => match[1])
-    if (!assets.length) return
+    const assets = new Set(Array.from(html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g), match => match[1]))
+    try {
+      const manifestResponse = await fetch('/asset-manifest.json', { cache: 'no-store' })
+      if (manifestResponse.ok) {
+        const files = await manifestResponse.json()
+        if (Array.isArray(files)) {
+          for (const file of files) {
+            if (typeof file === 'string' && file.startsWith('assets/')) assets.add(`/${file}`)
+          }
+        }
+      }
+    } catch (manifestError) {
+      // Older builds have no manifest; the shell assets still cache below.
+    }
+    if (!assets.size) return
     const cache = await caches.open(CACHE_NAME)
-    await cache.addAll(Array.from(new Set(assets)))
+    await cache.addAll(Array.from(assets))
   } catch (error) {
     // The app shell is still valid; assets are cached on the next online visit.
   }
