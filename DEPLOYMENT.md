@@ -4,6 +4,18 @@ AllTunes is one product: a public HTTPS music website and an installable PWA bui
 
 Nothing in this handoff creates an account, purchases a plan, or deploys the app. Those steps need your approval and your accounts.
 
+## Live deployment (22 December 2026)
+
+- **Public URL**: https://alltunes.onrender.com. HTTP redirects to HTTPS.
+- **Hosting**: Render Blueprint `AllTunes` with one Free Docker web service `alltunes`, built from GitHub `Stezzzo-dev/AllTunes` (`main`). The initial deployment used commit `5bd6fb7`; later commits to `main` sync through the same Blueprint.
+- **Health**: `/api/health` returns `200` with `ok: true`. Unknown `/api/...` paths return JSON `404`. The single origin serves `/`, `/search`, `/library`, `/stats`, artist and album routes, `/manifest.webmanifest`, `/sw.js`, icons, `/og-image.png`, and `/api`.
+- **Canonical URLs**: `render.yaml` copies `RENDER_EXTERNAL_URL` into `SITE_URL`. Canonical, Open Graph, and Twitter tags use `https://alltunes.onrender.com`; `/og-image.png` is `1200x630`.
+- **Verified on 22 December 2026** with curl and desktop headless Chrome (not a real mobile device): homepage, trending cards, search (20 songs for Radiohead), artist and album routes, refresh, in-app navigation, browser Back/Forward, library, playlist create/open/refresh, PWA manifest and icons, active service worker, cached app shell (10 entries), offline `/library` load from cache, and a simulated `390x844` mobile viewport with no horizontal overflow. PlayerBar, Now Playing, and the embedded YouTube fallback were also checked.
+- **Known production limits**: Free service sleeps after 15 idle minutes, so the first visit can take about a minute. From Render's outbound network, YouTube answered all four player clients with "Sign in to confirm you're not a bot", so `/api/ytmusic/audio/<videoId>` returns `503` and Sound Engine streaming does not play on this host. The PlayerBar shows the reason, and **Play in video player** plays the embedded YouTube fallback. The relay works on the local network.
+- **Videos source**: the optional `YOUTUBE_API_KEY` is not set in Render Environment, so Videos search is reported as unavailable in production. Add it as a secret environment variable in Render to enable it; never commit it.
+- **Not verified here**: installing the PWA on a device, real iPhone/Android playback, lock-screen and app-switch behavior, and real background audio.
+- **Next steps**: upgrade to Starter ($7/month) to avoid cold starts, add a custom domain and set `SITE_URL` to it, add `YOUTUBE_API_KEY` if public Videos search is needed, and run the real-device checks on iPhone and Android.
+
 ## 1. Current architecture
 
 - **Frontend**: React 19 + Vite 6 in `frontend/`. The production build in `frontend/dist/` contains the website, the PWA manifest, service worker, icons, and social preview image.
