@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#050308" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="AllTunes" />
+    <meta name="application-name" content="AllTunes" />
+    <meta
+      name="description"
+      content="__PAGE_DESCRIPTION__"
+    />
+    <link rel="canonical" href="__PAGE_URL__" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="AllTunes" />
+    <meta property="og:title" content="__PAGE_TITLE__" />
+    <meta
+      property="og:description"
+      content="__PAGE_DESCRIPTION__"
+    />
+    <meta property="og:url" content="__PAGE_URL__" />
+    <meta property="og:image" content="__SITE_URL__/og-image.png" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="AllTunes — Find your next favorite." />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="__PAGE_TITLE__" />
+    <meta
+      name="twitter:description"
+      content="__PAGE_DESCRIPTION__"
+    />
+    <meta name="twitter:image" content="__SITE_URL__/og-image.png" />
+    <meta name="twitter:image:alt" content="AllTunes — Find your next favorite." />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
+    <link rel="icon" type="image/png" sizes="512x512" href="/icons/icon-512.png" />
+    <title>__PAGE_TITLE__</title>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "WebApplication",
+        "name": "AllTunes",
+        "url": "__PAGE_URL__",
+        "description": "AllTunes is a free music website and installable app. Search songs, artists, albums, and videos, build playlists, and play music in the background.",
+        "applicationCategory": "MusicApplication",
+        "operatingSystem": "Web browser; installable on iPhone, Android, Windows, macOS, and Linux",
+        "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+        "image": "__SITE_URL__/og-image.png"
+      }
+    </script>
+    <script>
+      // Apply the saved theme before the first paint so the app never flashes
+      // the wrong palette. Invalid or outdated saved values fall back safely.
+      (function () {
+        try {
+          var allowed = ['after-dark', 'emerald', 'midnight-blue', 'royal-purple', 'gold', 'silver'];
+          var saved = localStorage.getItem('alltunes-theme-v1');
+          document.documentElement.dataset.theme = allowed.indexOf(saved) !== -1 ? saved : 'after-dark';
+        } catch (error) {
+          document.documentElement.dataset.theme = 'after-dark';
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>

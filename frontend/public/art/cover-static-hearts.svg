@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="50%" r="75%">
+      <stop offset="0" stop-color="#2b1020"/><stop offset="0.6" stop-color="#120711"/><stop offset="1" stop-color="#050207"/>
+    </radialGradient>
+    <linearGradient id="heart" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ff8fab"/><stop offset="1" stop-color="#ff1f52"/>
+    </linearGradient>
+  </defs>
+  <rect width="400" height="400" fill="url(#bg)"/>
+  <g stroke="#ff3d68" stroke-width="1.4" opacity="0.28" fill="none">
+    <path d="M0 80h130l24-52 30 104 26-78 22 44h168"/>
+    <path d="M0 320h150l26-46 28 80 24-56 20 30h152"/>
+  </g>
+  <path d="M200 312s-112-64-112-142c0-40 30-66 64-66 22 0 40 12 48 30 8-18 26-30 48-30 34 0 64 26 64 66 0 78-112 142-112 142z" fill="none" stroke="url(#heart)" stroke-width="9" stroke-linejoin="round"/>
+  <path d="M200 292s-88-52-88-118c0-28 22-46 46-46 18 0 32 10 42 28 10-18 24-28 42-28 24 0 46 18 46 46 0 66-88 118-88 118z" fill="url(#heart)" opacity="0.9"/>
+  <path d="M120 190h44l14-36 20 74 16-52 12 26h54" fill="none" stroke="#1a0610" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" opacity="0.75"/>
+</svg>

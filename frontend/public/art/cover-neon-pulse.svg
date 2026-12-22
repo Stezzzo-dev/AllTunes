@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1c0620"/><stop offset="0.6" stop-color="#0e0514"/><stop offset="1" stop-color="#050208"/>
+    </linearGradient>
+    <linearGradient id="pulse" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ff3d99"/><stop offset="1" stop-color="#2de2ff"/>
+    </linearGradient>
+  </defs>
+  <rect width="400" height="400" fill="url(#bg)"/>
+  <g fill="url(#pulse)" opacity="0.9">
+    <rect x="44" y="188" width="20" height="84" rx="8"/>
+    <rect x="76" y="150" width="20" height="160" rx="8"/>
+    <rect x="108" y="112" width="20" height="236" rx="8"/>
+    <rect x="140" y="168" width="20" height="124" rx="8"/>
+    <rect x="172" y="86" width="20" height="288" rx="8"/>
+    <rect x="204" y="140" width="20" height="180" rx="8"/>
+    <rect x="236" y="104" width="20" height="252" rx="8"/>
+    <rect x="268" y="160" width="20" height="140" rx="8"/>
+    <rect x="300" y="130" width="20" height="200" rx="8"/>
+    <rect x="332" y="184" width="20" height="92" rx="8"/>
+  </g>
+  <path d="M0 226h88l26-58 30 116 28-88 26 44h202" fill="none" stroke="#ff8fab" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" opacity="0.9"/>
+  <circle cx="200" cy="200" r="170" fill="none" stroke="#ff3d99" stroke-width="1.2" opacity="0.25"/>
+</svg>

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#160a3a"/><stop offset="0.42" stop-color="#5c1a7a"/><stop offset="0.72" stop-color="#ff5c6c"/><stop offset="1" stop-color="#ffb36b"/>
+    </linearGradient>
+    <radialGradient id="orb" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#fff1d0"/><stop offset="0.55" stop-color="#ffb36b"/><stop offset="1" stop-color="#ff3d68"/>
+    </radialGradient>
+  </defs>
+  <rect width="400" height="300" fill="url(#sky)"/>
+  <circle cx="200" cy="200" r="88" fill="url(#orb)"/>
+  <circle cx="200" cy="200" r="140" fill="none" stroke="#ffd0dc" stroke-width="1.4" opacity="0.3"/>
+  <g stroke="#2a0d33" stroke-width="9">
+    <line x1="0" y1="238" x2="400" y2="238"/><line x1="0" y1="258" x2="400" y2="258"/>
+  </g>
+  <rect y="286" width="400" height="114" fill="#0d0618"/>
+  <g stroke="#ff5c9a" stroke-width="1.6" opacity="0.6">
+    <line x1="200" y1="286" x2="0" y2="400"/><line x1="200" y1="286" x2="100" y2="400"/><line x1="200" y1="286" x2="200" y2="400"/><line x1="200" y1="286" x2="300" y2="400"/><line x1="200" y1="286" x2="400" y2="400"/>
+    <line x1="0" y1="310" x2="400" y2="310"/><line x1="0" y1="340" x2="400" y2="340"/><line x1="0" y1="376" x2="400" y2="376"/>
+  </g>
+  <path d="M0 286c56-30 110-34 160-10 40-24 90-30 130-8 40 22 76 18 110 2v30H0z" fill="#150822"/>
+</svg>
