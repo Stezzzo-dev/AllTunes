@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 import threading
@@ -16,6 +17,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 load_dotenv()
 app = Flask(__name__)
+app.logger.setLevel(logging.INFO)
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 # Production hosting: when frontend/dist exists (Docker build or
@@ -233,6 +235,18 @@ def handle_ytmusic_problem(error):
     payload = {"error": error.message}
     payload.update({key: value for key, value in error.extra.items() if value not in (None, "", [], {})})
     return jsonify(payload), error.status
+
+
+@app.errorhandler(500)
+def handle_internal_error(error):
+    # API clients expect JSON. Flask has already logged the traceback to the
+    # server log; keep the status at 500 and return an actionable message.
+    if request.path == "/api" or request.path.startswith("/api/"):
+        return jsonify({
+            "error": "AllTunes hit an internal error. Press Retry, or use the video player.",
+            "code": "internal_error",
+        }), 500
+    return error.get_response()
 
 
 class _TimeoutSession(requests.Session):
@@ -1136,6 +1150,43 @@ def _select_audio_format(streaming):
     return direct[0], False
 
 
+def _error_label(error):
+    """Short, safe error name for logs. Never includes URLs, headers, or cookies."""
+    if isinstance(error, requests.Timeout):
+        return "timeout"
+    if isinstance(error, requests.HTTPError):
+        response = getattr(error, "response", None)
+        status = getattr(response, "status_code", None)
+        return f"http_error_{status}" if status else "http_error"
+    if isinstance(error, requests.exceptions.ChunkedEncodingError):
+        return "chunked_encoding_error"
+    if isinstance(error, requests.ConnectionError):
+        return "connection_error"
+    return type(error).__name__
+
+
+def _player_error_text(error):
+    if isinstance(error, requests.Timeout):
+        return "Player request timed out."
+    if isinstance(error, requests.HTTPError):
+        status = getattr(getattr(error, "response", None), "status_code", None)
+        return f"Player request failed (HTTP {status})." if status else "Player request failed."
+    return "Could not reach the player service."
+
+
+def _safe_range_label(value):
+    return re.sub(r"[^0-9A-Za-z=,\- ]", "", str(value or ""))[:60]
+
+
+def _safe_tried_summary(tried):
+    parts = []
+    for entry in tried:
+        name = str(entry.get("client") or "?")[:24]
+        state = str(entry.get("status") or entry.get("error") or "unknown")[:48]
+        parts.append(f"{name}:{state}")
+    return ",".join(parts)[:300]
+
+
 def _resolve_stream(video_id, force=False):
     if not VIDEO_ID_RE.match(video_id or ""):
         raise YtMusicProblem("Invalid video id.", 400)
@@ -1155,7 +1206,11 @@ def _resolve_stream(video_id, force=False):
         try:
             data = _request_player(video_id, spec, visitor_data)
         except requests.RequestException as error:
-            tried.append({"client": spec["name"], "error": f"Request failed ({type(error).__name__})."})
+            app.logger.warning(
+                "ytmusic player request failed video=%s client=%s error=%s",
+                video_id, spec["name"], _error_label(error),
+            )
+            tried.append({"client": spec["name"], "error": _player_error_text(error)})
             continue
         status = data.get("playabilityStatus") if isinstance(data, dict) else {}
         status = status if isinstance(status, dict) else {}
@@ -1224,6 +1279,10 @@ def _resolve_stream(video_id, force=False):
     if not detail:
         detail = "No playable audio stream was returned"
     detail = detail.rstrip(".")
+    app.logger.warning(
+        "ytmusic stream resolve failed video=%s clients=%s",
+        video_id, _safe_tried_summary(tried),
+    )
     raise YtMusicProblem(
         f"AllTunes could not stream this track: {detail}.",
         503,
@@ -1248,87 +1307,236 @@ def ytmusic_stream(video_id):
     })
 
 
+def _upstream_headers(info, upstream_range):
+    return {
+        "User-Agent": info["userAgent"],
+        "Accept-Encoding": "identity",
+        "Origin": "https://www.youtube.com",
+        "Range": upstream_range,
+    }
+
+
+def _open_upstream(video_id, info, upstream_range, client_range):
+    """Open one upstream byte range. Refresh an expired URL once and return (response, info)."""
+    for attempt in range(2):
+        try:
+            upstream = _http_session().get(
+                info["url"],
+                headers=_upstream_headers(info, upstream_range),
+                stream=True,
+                timeout=(10, 30),
+            )
+        except requests.Timeout as error:
+            app.logger.warning(
+                "audio relay upstream timeout video=%s client=%s attempt=%s range=%s error=%s",
+                video_id, info.get("client"), attempt + 1, upstream_range, _error_label(error),
+            )
+            raise YtMusicProblem(
+                "The audio server did not answer in time. Press Retry, or use the video player.",
+                502,
+                code="stream_timeout",
+            )
+        except requests.RequestException as error:
+            app.logger.warning(
+                "audio relay upstream request failed video=%s client=%s attempt=%s range=%s error=%s",
+                video_id, info.get("client"), attempt + 1, upstream_range, _error_label(error),
+            )
+            raise YtMusicProblem(
+                "Could not reach the audio server. Press Retry, or use the video player.",
+                502,
+                code="upstream_unreachable",
+            )
+
+        status = upstream.status_code
+        if status in (403, 410) and attempt == 0:
+            # Signed stream URLs expire. Resolve a fresh one once and retry.
+            upstream.close()
+            app.logger.info(
+                "audio relay refreshing expired stream video=%s client=%s upstream_status=%s client_range=%s",
+                video_id, info.get("client"), status, client_range,
+            )
+            _invalidate_stream(video_id)
+            info = _resolve_stream(video_id, force=True)
+            continue
+        if status not in (200, 206):
+            upstream.close()
+            app.logger.warning(
+                "audio relay upstream refused video=%s client=%s upstream_status=%s upstream_range=%s client_range=%s",
+                video_id, info.get("client"), status, upstream_range, client_range,
+            )
+            if status == 429:
+                message = "The audio server is busy (HTTP 429). Wait a moment, then press Retry, or use the video player."
+            elif status >= 500:
+                message = f"The audio server failed (HTTP {status}). Press Retry, or use the video player."
+            else:
+                message = f"The audio server refused the stream (HTTP {status}). Try the video player instead."
+            raise YtMusicProblem(message, 502, code="stream_blocked")
+        return upstream, info
+
+    # The loop always returns or raises. This guard keeps a failed retry a 502, never a 500.
+    raise YtMusicProblem("The audio server refused the stream. Try the video player instead.", 502, code="stream_blocked")
+
+
 @app.route("/api/ytmusic/audio/<video_id>", methods=["GET"])
 def ytmusic_audio(video_id):
     if not VIDEO_ID_RE.match(video_id or ""):
         raise YtMusicProblem("Invalid video id.", 400)
     range_header = (request.headers.get("Range") or "").strip()
-    info = _resolve_stream(video_id)
+    client_range = _safe_range_label(range_header) or "full"
+    try:
+        info = _resolve_stream(video_id)
+    except YtMusicProblem as error:
+        app.logger.info(
+            "audio relay resolve failed video=%s status=%s code=%s",
+            video_id, error.status, error.extra.get("code", ""),
+        )
+        raise
+
     total = int(info.get("contentLength") or 0)
-
-    # Turn the client's range (often open-ended "bytes=0-" from a browser
-    # media element) into a bounded range the audio CDN accepts. Suffix
-    # ranges ("bytes=-500") pass through, capped to one relay chunk.
-    suffix_match = re.match(r"^bytes=-(\d+)$", range_header)
-    if suffix_match:
-        suffix_size = max(1, int(suffix_match.group(1)))
-        if total:
-            # The CDN refuses suffix ranges, so ask for the explicit tail.
-            suffix_size = min(suffix_size, total, YTMUSIC_RELAY_CHUNK)
-            upstream_range = f"bytes={total - suffix_size}-{total - 1}"
-        else:
-            upstream_range = f"bytes=0-{min(suffix_size, YTMUSIC_RELAY_CHUNK) - 1}"
+    full_file = not range_header and total > 0
+    client_status = None
+    if full_file:
+        # No Range header: send the whole track as HTTP 200. The audio CDN
+        # refuses ranges larger than 1 MiB, so fetch it in bounded chunks.
+        client_status = 200
+        upstream_ranges = [
+            f"bytes={offset}-{min(offset + YTMUSIC_RELAY_CHUNK, total) - 1}"
+            for offset in range(0, total, YTMUSIC_RELAY_CHUNK)
+        ]
     else:
-        match = re.match(r"^bytes=(\d+)-(\d*)$", range_header)
-        start = int(match.group(1)) if match else 0
-        requested_end = int(match.group(2)) if match and match.group(2) else None
-        if total and start >= total:
-            response = jsonify({"error": "Requested range is not satisfiable."})
-            response.status_code = 416
-            response.headers["Content-Range"] = f"bytes */{total}"
-            return response
-        max_end = start + YTMUSIC_RELAY_CHUNK - 1
-        if total:
-            max_end = min(max_end, total - 1)
-        end = max_end if requested_end is None else min(requested_end, max_end)
-        if end < start:
-            end = start
-        upstream_range = f"bytes={start}-{end}"
+        # Turn the client's range (often open-ended "bytes=0-" from a browser
+        # media element) into a bounded range the audio CDN accepts. Suffix
+        # ranges ("bytes=-500") pass through, capped to one relay chunk.
+        suffix_match = re.match(r"^bytes=-(\d+)$", range_header)
+        if suffix_match:
+            suffix_size = max(1, int(suffix_match.group(1)))
+            if total:
+                # The CDN refuses suffix ranges, so ask for the explicit tail.
+                suffix_size = min(suffix_size, total, YTMUSIC_RELAY_CHUNK)
+                upstream_range = f"bytes={total - suffix_size}-{total - 1}"
+            else:
+                upstream_range = f"bytes=0-{min(suffix_size, YTMUSIC_RELAY_CHUNK) - 1}"
+        else:
+            match = re.match(r"^bytes=(\d+)-(\d*)$", range_header)
+            # Treat an overlong number as malformed instead of calling int() on it.
+            if match and (len(match.group(1)) > 15 or len(match.group(2) or "") > 15):
+                match = None
+            start = int(match.group(1)) if match else 0
+            requested_end = int(match.group(2)) if match and match.group(2) else None
+            if total and start >= total:
+                response = jsonify({"error": "Requested range is not satisfiable."})
+                response.status_code = 416
+                response.headers["Content-Range"] = f"bytes */{total}"
+                return response
+            max_end = start + YTMUSIC_RELAY_CHUNK - 1
+            if total:
+                max_end = min(max_end, total - 1)
+            end = max_end if requested_end is None else min(requested_end, max_end)
+            if end < start:
+                end = start
+            upstream_range = f"bytes={start}-{end}"
+        upstream_ranges = [upstream_range]
 
-    upstream = None
-    for attempt in range(2):
-        headers = {
-            "User-Agent": info["userAgent"],
-            "Accept-Encoding": "identity",
-            "Origin": "https://www.youtube.com",
-            "Range": upstream_range,
-        }
-        try:
-            upstream = _http_session().get(info["url"], headers=headers, stream=True, timeout=(10, 30))
-        except requests.RequestException:
-            raise YtMusicProblem("Could not reach the audio server. Check your internet connection and try again.", 502)
-        if upstream.status_code in (403, 410) and attempt == 0:
-            # Signed URLs expire. Resolve a fresh one once and retry.
-            upstream.close()
-            _invalidate_stream(video_id)
-            info = _resolve_stream(video_id, force=True)
-            continue
-        break
-
-    if upstream.status_code not in (200, 206):
-        status_code = upstream.status_code
+    upstream, info = _open_upstream(video_id, info, upstream_ranges[0], client_range)
+    chunks = upstream.iter_content(chunk_size=64 * 1024)
+    expected_length = upstream.headers.get("Content-Length")
+    expected_bytes = int(expected_length) if str(expected_length or "").isdigit() else 0
+    try:
+        # Read the first chunk before sending headers. If this fails, the relay
+        # can still return a structured 502 instead of a bare HTTP 500 page.
+        first_chunk = b""
+        for chunk in chunks:
+            if chunk:
+                first_chunk = chunk
+                break
+    except Exception as error:
         upstream.close()
+        app.logger.warning(
+            "audio relay upstream read failed video=%s client=%s phase=first_chunk error=%s cause=%s",
+            video_id,
+            info.get("client"),
+            _error_label(error),
+            _error_label(error.__cause__) if error.__cause__ is not None else "none",
+        )
         raise YtMusicProblem(
-            f"The audio server refused the stream (HTTP {status_code}). Try the video player instead.",
+            "The audio server stopped before sending audio. Press Retry, or use the video player.",
             502,
-            code="stream_blocked",
+            code="stream_interrupted",
+        )
+    if not first_chunk and expected_bytes > 0:
+        upstream.close()
+        app.logger.warning(
+            "audio relay upstream sent an empty body video=%s client=%s expected_bytes=%s",
+            video_id, info.get("client"), expected_bytes,
+        )
+        raise YtMusicProblem(
+            "The audio server sent no audio. Press Retry, or use the video player.",
+            502,
+            code="stream_interrupted",
         )
 
-    response_headers = {"Accept-Ranges": "bytes", "Cache-Control": "no-store"}
-    for name in ("Content-Type", "Content-Length", "Content-Range"):
-        value = upstream.headers.get(name)
-        if value:
-            response_headers[name] = value
-    response_headers.setdefault("Content-Type", info["mimeType"])
-    upstream_status = upstream.status_code
+    if full_file:
+        response_headers = {
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "no-store",
+            "Content-Type": info["mimeType"],
+            "Content-Length": str(total),
+        }
+        upstream_status = 200
+    else:
+        response_headers = {"Accept-Ranges": "bytes", "Cache-Control": "no-store"}
+        for name in ("Content-Type", "Content-Length", "Content-Range"):
+            value = upstream.headers.get(name)
+            if value:
+                response_headers[name] = value
+        response_headers.setdefault("Content-Type", info["mimeType"])
+        upstream_status = client_status or upstream.status_code
+
+    # If the CDN ignores Range and sends the whole file as HTTP 200, do not ask
+    # for more chunks after it.
+    remaining_ranges = [] if (full_file and upstream.status_code == 200) else upstream_ranges[1:]
+    stream_info = info
 
     def relay():
+        nonlocal stream_info
         try:
-            for chunk in upstream.iter_content(chunk_size=64 * 1024):
+            if first_chunk:
+                yield first_chunk
+            for chunk in chunks:
                 if chunk:
                     yield chunk
+        except Exception as error:
+            # Headers are already sent. Log the failure and end the body; HTTP
+            # clients see a short read and can retry with a byte range.
+            app.logger.warning(
+                "audio relay stream interrupted video=%s client=%s phase=first_range error=%s",
+                video_id, stream_info.get("client"), _error_label(error),
+            )
+            return
         finally:
             upstream.close()
+
+        for next_range in remaining_ranges:
+            try:
+                next_upstream, stream_info = _open_upstream(video_id, stream_info, next_range, client_range)
+            except YtMusicProblem as error:
+                app.logger.warning(
+                    "audio relay full stream stopped video=%s client=%s next_range=%s code=%s",
+                    video_id, stream_info.get("client"), next_range, error.extra.get("code", "upstream_error"),
+                )
+                return
+            try:
+                for chunk in next_upstream.iter_content(chunk_size=64 * 1024):
+                    if chunk:
+                        yield chunk
+            except Exception as error:
+                app.logger.warning(
+                    "audio relay stream interrupted video=%s client=%s next_range=%s error=%s",
+                    video_id, stream_info.get("client"), next_range, _error_label(error),
+                )
+                return
+            finally:
+                next_upstream.close()
 
     return Response(stream_with_context(relay()), status=upstream_status, headers=response_headers)
 
