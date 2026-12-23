@@ -79,6 +79,35 @@ export function crossfadeLabel(seconds) {
   return value > 0 ? `${value} s` : 'Off'
 }
 
+export const AUTOPLAY_BLOCKED_MESSAGE = 'The browser blocked autoplay. Press play on the audio player.'
+
+// Friendly playback error copy for the current provider. Only providers that
+// stream remote audio get provider-specific wording.
+export function audioErrorMessage(provider) {
+  if (typeof provider?.toEmbeddedTrack === 'function') {
+    return `${provider.name || 'Music'} could not stream this track. Try the video player instead.`
+  }
+  if (provider?.capabilities?.streamingAudio) {
+    return `This ${provider.name || 'native'} track could not be played. It may be unavailable, or the connection dropped. Try another track.`
+  }
+  if (provider?.playbackKind === 'html5') return 'This audio file could not be played in the browser.'
+  return 'This audio could not be played. Try another track.'
+}
+
+// HTMLMediaElement.play() rejects with AbortError when a pause, track switch,
+// or system interruption cancels the pending play. That is not a stream error.
+// NotAllowedError is the browser autoplay policy, not a provider failure.
+export function classifyPlayFailure(error) {
+  const name = error && typeof error === 'object' ? error.name : ''
+  if (name === 'AbortError') return 'interrupted'
+  if (name === 'NotAllowedError') return 'blocked'
+  return 'failed'
+}
+
+export function playFailureMessage(error, provider) {
+  return classifyPlayFailure(error) === 'blocked' ? AUTOPLAY_BLOCKED_MESSAGE : audioErrorMessage(provider)
+}
+
 // Picks the next track from the upcoming queue. Shuffle chooses any queued
 // track; otherwise the first one is used. An optional `accept` filter limits
 // which queued tracks can be chosen (crossfade skips non-HTML5 tracks when

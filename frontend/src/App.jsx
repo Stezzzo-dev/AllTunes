@@ -49,6 +49,9 @@ import {
   savePlaybackSettings,
   pickNextFromQueue,
   pickRepeatWrap,
+  audioErrorMessage,
+  classifyPlayFailure,
+  playFailureMessage,
   SLEEP_FADE_SECONDS,
 } from './data/playback.js'
 import { readLocalMetadata, readAudioDuration } from './data/localMetadata.js'
@@ -84,19 +87,6 @@ const DISCOVERY_PROVIDER = PROVIDER_ORDER
 function initialQueueVisibility() {
   if (typeof window === 'undefined') return true
   return window.innerWidth > 1280
-}
-
-// Friendly playback error copy for the current provider. Only providers that
-// stream remote audio get provider-specific wording.
-function audioErrorMessage(provider) {
-  if (typeof provider?.toEmbeddedTrack === 'function') {
-    return `${provider.name || 'Music'} could not stream this track. Try the video player instead.`
-  }
-  if (provider?.capabilities?.streamingAudio) {
-    return `This ${provider.name || 'native'} track could not be played. It may be unavailable, or the connection dropped. Try another track.`
-  }
-  if (provider?.playbackKind === 'html5') return 'This audio file could not be played in the browser.'
-  return 'This audio could not be played. Try another track.'
 }
 
 // Search extras (artists and albums) for providers that support them.
@@ -287,6 +277,7 @@ export default function App() {
   sourceRef.current = source
   const initialSearchStartedRef = useRef(false)
   const iosHandoffRef = useRef(null)
+  const audioErrorProbeRef = useRef(0)
 
   // URL routing: keep browser Back/Forward in sync with the existing tabs and
   // detail pages, and update the title and social metadata for the current
@@ -965,8 +956,8 @@ export default function App() {
     if (!handoff || audio.paused) {
       const attempt = audio.play()
       if (attempt && typeof attempt.catch === 'function') {
-        attempt.catch(() => {
-          if (!cancelled) setAudioError('The browser blocked autoplay. Press play on the audio player.')
+        attempt.catch(error => {
+          if (!cancelled) handleAudioPlayFailure(error, current.id)
         })
       }
     }
@@ -1026,6 +1017,26 @@ export default function App() {
     }, 20000)
   }
 
+  // A rejected play() must never leave the player stuck in Loading. AbortError
+  // only means a pause, track switch, or system interruption cancelled the
+  // pending play. NotAllowedError is the browser autoplay policy, not a stream
+  // failure, so clear the load timer and explain what the listener can do.
+  function handleAudioPlayFailure(error, expectedId = currentRef.current?.id) {
+    const kind = classifyPlayFailure(error)
+    if (kind === 'interrupted') return false
+    if (expectedId && currentRef.current?.id !== expectedId) return false
+    const audio = audioRef.current
+    if (audio && !audio.paused && !audio.ended) return false
+    clearAudioLoadTimer()
+    setAudioLoading(false)
+    setAudioPlaying(false)
+    if (liveRef.current?.html5Current) mediaSessionRef.current.setPlaybackState('paused')
+    // Keep the streamBlocked flag from the media error event so the embedded
+    // video fallback stays available after a failed play() promise.
+    setAudioError(playFailureMessage(error, getTrackProvider(currentRef.current)))
+    return true
+  }
+
   function retryAudio() {
     const audio = audioRef.current
     const track = currentRef.current
@@ -1033,6 +1044,7 @@ export default function App() {
     if (!audio || !track || !liveRef.current?.html5Current) return
     endCrossfade()
     clearAudioLoadTimer()
+    audioErrorProbeRef.current += 1
     iosHandoffRef.current = null
     enablePlaybackAudioSession()
     setAudioError('')
@@ -1055,13 +1067,7 @@ export default function App() {
     if (streaming) armAudioLoadTimer()
     const attempt = audio.play()
     if (attempt && typeof attempt.catch === 'function') {
-      attempt.catch(() => {
-        setAudioPlaying(false)
-        setAudioLoading(false)
-        clearAudioLoadTimer()
-        setAudioError(audioErrorMessage(getTrackProvider(currentRef.current)))
-        mediaSessionRef.current.setPlaybackState('paused')
-      })
+      attempt.catch(error => { handleAudioPlayFailure(error, track.id) })
     }
   }
 
@@ -1112,18 +1118,19 @@ export default function App() {
     if (!audio) return
     enablePlaybackAudioSession()
     if (webAudioPathRef.current) resumeAudio().catch(() => {})
+    audioErrorProbeRef.current += 1
     setAudioError('')
+    if (getTrackProvider(currentRef.current)?.capabilities?.streamingAudio && audio.readyState < 3) {
+      setAudioLoading(true)
+      armAudioLoadTimer()
+    }
     const fade = crossfadeRef.current
     if (fade?.clone?.paused && fade.startedAt) {
       try { fade.clone.play().catch(() => {}) } catch (error) { /* clone is done */ }
     }
     const attempt = audio.play()
     if (attempt && typeof attempt.catch === 'function') {
-      attempt.catch(() => {
-        setAudioError(audioErrorMessage(getTrackProvider(currentRef.current)))
-        setAudioPlaying(false)
-        mediaSessionRef.current.setPlaybackState('paused')
-      })
+      attempt.catch(error => { handleAudioPlayFailure(error) })
     }
   }
 
@@ -1512,6 +1519,7 @@ export default function App() {
 
   function beginTrack(item, source = 'unknown') {
     if (!item) return
+    audioErrorProbeRef.current += 1
     const cleanSource = source || 'unknown'
     lastPlaySourceRef.current = cleanSource
     lastAudioTimeRef.current = 0
@@ -1600,11 +1608,7 @@ export default function App() {
         if (webAudioPathRef.current) resumeAudio().catch(() => {})
         const attempt = audio.play()
         if (attempt && typeof attempt.catch === 'function') {
-          attempt.catch(() => {
-            setAudioError('The browser blocked playback. Press play to continue.')
-            setAudioPlaying(false)
-            mediaSessionRef.current.setPlaybackState('paused')
-          })
+          attempt.catch(error => { handleAudioPlayFailure(error) })
         }
       }
       return
@@ -1706,14 +1710,16 @@ export default function App() {
     markPlayed(target)
     const attempt = audio.play()
     if (attempt && typeof attempt.catch === 'function') {
-      attempt.catch(() => {
+      attempt.catch(error => {
+        if (classifyPlayFailure(error) === 'interrupted') {
+          ignoreNextPauseRef.current = false
+          ignorePauseUntilRef.current = 0
+          return
+        }
         if (iosHandoffRef.current === target.id) iosHandoffRef.current = null
         ignoreNextPauseRef.current = false
         ignorePauseUntilRef.current = 0
-        setAudioPlaying(false)
-        setAudioLoading(false)
-        setAudioError(audioErrorMessage(provider))
-        mediaSessionRef.current.setPlaybackState('paused')
+        handleAudioPlayFailure(error, null)
       })
     }
     return true
@@ -1746,6 +1752,24 @@ export default function App() {
 
     const advance = pickNextOnEnd()
     if (!advance) {
+      if (repeatOn && current) {
+        // Repeat queue with only this track in the session: the looping native
+        // element already wrapped to the start. Keep it playing and count a
+        // fresh play instead of stopping at the end.
+        beginTrack(current, 'queue')
+        enablePlaybackAudioSession()
+        setAudioError('')
+        setAudioPlaying(true)
+        setAudioLoading(false)
+        mediaSessionRef.current.refreshActions()
+        mediaSessionRef.current.setPlaybackState('playing')
+        syncMediaPositionState(true)
+        const attempt = audio.play()
+        if (attempt && typeof attempt.catch === 'function') {
+          attempt.catch(error => { handleAudioPlayFailure(error, current.id) })
+        }
+        return
+      }
       try { audio.pause() } catch (error) { /* element is already paused */ }
       mediaSessionRef.current.clearPosition()
       return
@@ -2037,18 +2061,19 @@ export default function App() {
       if (audio.paused) {
         enablePlaybackAudioSession()
         if (webAudioPathRef.current) resumeAudio().catch(() => {})
+        audioErrorProbeRef.current += 1
         setAudioError('')
+        if (getTrackProvider(current)?.capabilities?.streamingAudio && audio.readyState < 3) {
+          setAudioLoading(true)
+          armAudioLoadTimer()
+        }
         const fade = crossfadeRef.current
         if (fade?.clone?.paused && fade.startedAt) {
           try { fade.clone.play().catch(() => {}) } catch (error) { /* clone is done */ }
         }
         const attempt = audio.play()
         if (attempt && typeof attempt.catch === 'function') {
-          attempt.catch(() => {
-            setAudioPlaying(false)
-            setAudioError(audioErrorMessage(currentProvider))
-            if (html5Current) mediaSessionRef.current.setPlaybackState('paused')
-          })
+          attempt.catch(error => { handleAudioPlayFailure(error, current.id) })
         }
       } else {
         // If Web Audio lost audio focus, try to resume it before pausing.
@@ -2165,6 +2190,7 @@ export default function App() {
 
   function handleAudioPlay() {
     clearAudioLoadTimer()
+    audioErrorProbeRef.current += 1
     setAudioPlaying(true)
     setAudioLoading(false)
     setAudioError('')
@@ -2248,6 +2274,11 @@ export default function App() {
     // back to the start of the session list.
     const advance = pickNextOnEnd()
     if (!advance) {
+      if (repeatOn && current) {
+        // Repeat queue with only this track in the session.
+        restartCurrent()
+        return
+      }
       mediaSessionRef.current.clearPosition()
       return
     }
@@ -2259,6 +2290,8 @@ export default function App() {
     clearAudioLoadTimer()
     const provider = getTrackProvider(current)
     const failedTrack = current
+    const probeToken = audioErrorProbeRef.current + 1
+    audioErrorProbeRef.current = probeToken
     setAudioPlaying(false)
     setAudioLoading(false)
     mediaSessionRef.current.setPlaybackState('paused')
@@ -2279,6 +2312,7 @@ export default function App() {
       setStreamBlocked(true)
       Promise.resolve(provider.describeStreamError(failedTrack))
         .then(message => {
+          if (probeToken !== audioErrorProbeRef.current) return
           if (message && currentRef.current?.id === failedTrack?.id) setAudioError(message)
         })
         .catch(() => {})
@@ -2316,9 +2350,14 @@ export default function App() {
   }
 
   // Native streams such as YouTube Music can buffer while the track loads or seeks.
-  function handleAudioBuffering() {
+  // A paused element is not waiting to play: this keeps a blocked autoplay
+  // rejection from re-arming the loader timer when loadstart or waiting fires
+  // later for the preloaded source.
+  function handleAudioBuffering(event) {
     const provider = getTrackProvider(current)
     if (!provider?.capabilities?.streamingAudio) return
+    const audio = event?.currentTarget || audioRef.current
+    if (audio && audio.paused) return
     setAudioLoading(true)
     armAudioLoadTimer()
   }
@@ -2564,6 +2603,7 @@ export default function App() {
   }
 
   function closeStage() {
+    audioErrorProbeRef.current += 1
     endCrossfade()
     stopPreload()
     const audio = audioRef.current

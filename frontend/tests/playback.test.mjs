@@ -27,6 +27,10 @@ import {
   formatSleepRemaining,
   pickNextFromQueue,
   pickRepeatWrap,
+  AUTOPLAY_BLOCKED_MESSAGE,
+  audioErrorMessage,
+  classifyPlayFailure,
+  playFailureMessage,
 } from '../src/data/playback.js'
 import { cleanLyricsText, parseLrc } from '../src/data/lyrics.js'
 import { paletteFromPixels, applyDynamicTheme, clearDynamicTheme } from '../src/theme/artwork.js'
@@ -2185,4 +2189,43 @@ test('playlist backup UI shows validation details before merge or replace', () =
   assert.match(view, /This cannot be undone\./)
   assert.match(view, /role="alert"/)
   assert.match(view, /onExportPlaylists/)
+})
+
+/* ---- Phase 11: mobile playback and queue reliability ---- */
+
+test('play failures ignore interruptions and name autoplay blocks correctly', () => {
+  const provider = {
+    name: 'Music',
+    playbackKind: 'html5',
+    capabilities: { streamingAudio: true },
+    toEmbeddedTrack() {},
+  }
+  assert.equal(classifyPlayFailure({ name: 'AbortError' }), 'interrupted')
+  assert.equal(classifyPlayFailure({ name: 'NotAllowedError' }), 'blocked')
+  assert.equal(classifyPlayFailure(new Error('decode')), 'failed')
+  assert.equal(playFailureMessage({ name: 'NotAllowedError' }, provider), AUTOPLAY_BLOCKED_MESSAGE)
+  assert.match(playFailureMessage(new Error('decode'), provider), /could not stream this track/)
+  assert.match(audioErrorMessage({ name: 'Local', playbackKind: 'html5' }), /could not be played in the browser/)
+})
+
+test('player clears loading on play rejection and ignores stale play and probe errors', () => {
+  const app = readFileSync(fileURLToPath(new URL('../src/App.jsx', import.meta.url)), 'utf8')
+  const playFailure = app.match(/function handleAudioPlayFailure[\s\S]*?\n  }/)?.[0] || ''
+  assert.match(playFailure, /classifyPlayFailure\(error\)/)
+  assert.match(playFailure, /kind === 'interrupted'/)
+  assert.match(playFailure, /clearAudioLoadTimer\(\)\s*setAudioLoading\(false\)\s*setAudioPlaying\(false\)/)
+  assert.match(playFailure, /setAudioError\(playFailureMessage/)
+  assert.doesNotMatch(playFailure, /setStreamBlocked\(false\)/)
+  assert.match(app, /function handleAudioBuffering\(event\)[\s\S]*?if \(audio && audio\.paused\) return/)
+  assert.match(app, /handleAudioPlayFailure\(error, track\.id\)/)
+  assert.match(app, /handleAudioPlayFailure\(error, current\.id\)/)
+  assert.match(app, /audioErrorProbeRef\.current \+= 1/)
+  assert.match(app, /const probeToken = audioErrorProbeRef\.current \+ 1[\s\S]*?if \(probeToken !== audioErrorProbeRef\.current\) return/)
+  assert.match(app, /getTrackProvider\(current\)\?\.capabilities\?\.streamingAudio && audio\.readyState < 3/)
+})
+
+test('repeat queue restarts a one-track session at the natural end', () => {
+  const app = readFileSync(fileURLToPath(new URL('../src/App.jsx', import.meta.url)), 'utf8')
+  assert.match(app, /function handleAudioEnded\(\)[\s\S]*?if \(repeatOn && current\) \{\s*\/\/ Repeat queue with only this track in the session\.\s*restartCurrent\(\)/)
+  assert.match(app, /function handleNativeTrackWrap\(audio, fromTime\)[\s\S]*?if \(repeatOn && current\) \{\s*\/\/ Repeat queue with only this track in the session: the looping native/)
 })
