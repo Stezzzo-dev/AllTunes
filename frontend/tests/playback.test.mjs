@@ -30,7 +30,12 @@ import {
 import { cleanLyricsText, parseLrc } from '../src/data/lyrics.js'
 import { paletteFromPixels, applyDynamicTheme, clearDynamicTheme } from '../src/theme/artwork.js'
 import { parseFileName, readLocalMetadata } from '../src/data/localMetadata.js'
-import { toCatalogTrack, loadFavorites, FAVORITES_KEY } from '../src/data/library.js'
+import {
+  toCatalogTrack, loadFavorites, saveFavorites, FAVORITES_KEY,
+  loadPlaylists, savePlaylists, PLAYLISTS_KEY,
+  loadQueueState, saveQueueState, QUEUE_KEY,
+  RECENT_KEY, SEARCH_HISTORY_KEY,
+} from '../src/data/library.js'
 import { createListeningTracker } from '../src/analytics/tracker.js'
 import { createEmptyListening } from '../src/analytics/store.js'
 import { setAudioElementGain } from '../src/audio/SoundEngine.js'
@@ -65,6 +70,17 @@ import {
   resetInstallPromptForTests,
   subscribeInstall,
 } from '../src/pwa/install.js'
+import {
+  UPDATE_CHECK_INTERVAL_MS,
+  applyUpdate,
+  checkForUpdate,
+  dismissUpdate,
+  getUpdateState,
+  registerServiceWorker,
+  resetUpdateManagerForTests,
+  setUpdateSafety,
+  subscribeUpdate,
+} from '../src/pwa/register.js'
 
 function withLocalStorage(run) {
   const store = new Map()
@@ -962,7 +978,20 @@ test('PWA manifest, icons, and service worker are wired for iPhone', () => {
   assert.match(sw, /\/assets\//)
   assert.match(sw, /\/art\//)
   assert.match(sw, /handleNavigation\(event\)/)
-  assert.match(sw, /event\.waitUntil\(refresh/)
+  assert.doesNotMatch(sw, /event\.waitUntil\(refresh/)
+  // A new worker waits for the page to ask it to activate; it never activates
+  // during install while an older page may still be open.
+  const installBlock = sw.slice(sw.indexOf("addEventListener('install'"), sw.indexOf("addEventListener('activate'"))
+  assert.ok(installBlock.length > 0, 'install listener exists')
+  assert.doesNotMatch(installBlock, /skipWaiting/, 'install does not activate immediately')
+  assert.match(sw, /addEventListener\('message'/)
+  assert.match(sw, /data\.type !== 'SKIP_WAITING'/)
+  assert.match(sw, /self\.skipWaiting\(\)/)
+  assert.match(sw, /key\.startsWith\(CACHE_PREFIX\) && key !== CACHE_NAME/)
+  assert.match(sw, /precacheBuildAssets\(\)[\s\S]*?await cache\.addAll/)
+  assert.match(sw, /if \(cached\) return cached/)
+  assert.match(sw, /cache\.put\('\/index\.html', response\.clone\(\)\)\.catch/)
+  assert.doesNotMatch(sw, /cache\.put\('\/index\.html'[\s\S]{0,80}handleNavigation/)
   for (const asset of ['favicon.svg', 'icons/apple-touch-icon.png', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable-512.png']) {
     assert.equal(existsSync(`${publicDir}${asset}`), true, `${asset} exists`)
     assert.match(sw, new RegExp(`'/${asset.replace(/\./g, '\\.')}'`))
@@ -1291,5 +1320,409 @@ test('production build keeps __PAGE_URL__ for Flask deep-link metadata', () => {
     assert.ok(manifest.some(file => file.startsWith('assets/space-grotesk-latin-var-') && file.endsWith('.woff2')), 'self-hosted Space Grotesk is listed')
   } finally {
     rmSync(outDir, { recursive: true, force: true })
+  }
+})
+
+/* ---- Phase 7: playlist protection and automatic update lifecycle ---- */
+
+test('playlist storage keeps the existing key and data across reloads', () => {
+  withLocalStorage(store => {
+    const original = [
+      {
+        id: 'pl-1', name: 'Road Trip', createdAt: 1700000000000, tracks: [
+          { id: 'yt-a', title: 'Song A', channel: 'Artist A', providerId: 'youtube', url: 'https://www.youtube.com/watch?v=yt-a' },
+          { id: 'yt-b', title: 'Song B', channel: 'Artist B', providerId: 'youtube', thumbnail: 'https://i.ytimg.com/vi/yt-b/hq.jpg' },
+        ],
+      },
+      { id: 'pl-2', name: 'Empty', createdAt: 1700000000001, tracks: [] },
+    ]
+    const favoriteRaw = JSON.stringify([{ id: 'yt-fav', title: 'Favorite', providerId: 'youtube' }])
+    const queueRaw = JSON.stringify({
+      current: { id: 'yt-a', title: 'Song A', providerId: 'youtube' },
+      queue: [{ id: 'yt-b', title: 'Song B', providerId: 'youtube' }],
+      cycle: [],
+    })
+    store.set(FAVORITES_KEY, favoriteRaw)
+    store.set(RECENT_KEY, JSON.stringify([{ id: 'yt-recent', title: 'Recent', providerId: 'youtube' }]))
+    store.set(QUEUE_KEY, queueRaw)
+    store.set(SEARCH_HISTORY_KEY, JSON.stringify(['radiohead']))
+    store.set(PLAYLISTS_KEY, JSON.stringify(original))
+
+    const loaded = loadPlaylists()
+    assert.equal(loaded.length, 2)
+    assert.equal(loaded[0].id, 'pl-1')
+    assert.equal(loaded[0].name, 'Road Trip')
+    assert.equal(loaded[0].createdAt, 1700000000000)
+    assert.deepEqual(loaded[0].tracks.map(track => track.id), ['yt-a', 'yt-b'])
+    assert.equal(loaded[0].tracks[0].title, 'Song A')
+
+    // Reading is side-effect free: loading a new build before an edit leaves
+    // the stored playlist JSON exactly as the previous build saved it.
+    assert.equal(store.get(PLAYLISTS_KEY), JSON.stringify(original))
+
+    savePlaylists(loaded)
+    const afterDeploy = loadPlaylists()
+    assert.deepEqual(
+      afterDeploy.map(playlist => ({
+        id: playlist.id,
+        name: playlist.name,
+        createdAt: playlist.createdAt,
+        tracks: playlist.tracks.map(track => track.id),
+      })),
+      [
+        { id: 'pl-1', name: 'Road Trip', createdAt: 1700000000000, tracks: ['yt-a', 'yt-b'] },
+        { id: 'pl-2', name: 'Empty', createdAt: 1700000000001, tracks: [] },
+      ],
+    )
+    // Saving playlists does not touch favorites, queue, recent, or history.
+    assert.equal(store.get(FAVORITES_KEY), favoriteRaw)
+    assert.equal(store.get(QUEUE_KEY), queueRaw)
+    assert.equal(store.get(RECENT_KEY), JSON.stringify([{ id: 'yt-recent', title: 'Recent', providerId: 'youtube' }]))
+    assert.equal(store.get(SEARCH_HISTORY_KEY), JSON.stringify(['radiohead']))
+    assert.equal(loadFavorites()[0].id, 'yt-fav')
+    assert.equal(loadQueueState().current.id, 'yt-a')
+  })
+})
+
+test('playlist migration keeps valid tracks and the existing key only', () => withLocalStorage(store => {
+  store.set(PLAYLISTS_KEY, JSON.stringify([
+    {
+      id: 'legacy', name: '  Old   Mix  ', createdAt: 1690000000000, tracks: [
+        { id: 'audius-1', title: 'Removed provider song', providerId: 'audius' },
+        { id: 'yt-ok', title: 'Still Here', providerId: 'youtube' },
+        { id: 'yt-ok', title: 'Duplicate' },
+      ],
+    },
+  ]))
+  const loaded = loadPlaylists()
+  assert.equal(loaded.length, 1)
+  assert.equal(loaded[0].name, 'Old Mix')
+  assert.deepEqual(loaded[0].tracks.map(track => track.id), ['yt-ok'])
+  // The existing key is the only playlist storage; no backup or extra keys.
+  assert.deepEqual([...store.keys()], [PLAYLISTS_KEY])
+}))
+
+test('App saves playlists on edits, not on mount, and protects other local stores', () => {
+  const app = readFileSync(fileURLToPath(new URL('../src/App.jsx', import.meta.url)), 'utf8')
+  assert.doesNotMatch(app, /useEffect\(\(\) => savePlaylists\(playlists\)/)
+  assert.match(app, /function usePersistOnChange/)
+  assert.match(app, /usePersistOnChange\(saveFavorites, favorites\)/)
+  assert.match(app, /usePersistOnChange\(saveRecent, recent\)/)
+  assert.match(app, /usePersistOnChange\(saveSearchHistory, searchHistory\)/)
+  assert.match(app, /usePersistOnChange\(state => saveQueueState/)
+  assert.match(app, /function commitPlaylists\(next\) \{[\s\S]*?setPlaylists\(next\)[\s\S]*?savePlaylists\(next\)/)
+  assert.match(app, /subscribeUpdate\(setAppUpdate\)/)
+  assert.match(app, /setUpdateSafety\(\{[\s\S]*?playbackActive:[\s\S]*?localFilesActive:/)
+  assert.match(app, /className="update-banner"/)
+  assert.match(app, /Update now/)
+  assert.match(app, />Later</)
+})
+
+function makeEventTarget() {
+  const handlers = new Map()
+  return {
+    addEventListener(type, handler) {
+      if (!handlers.has(type)) handlers.set(type, new Set())
+      handlers.get(type).add(handler)
+    },
+    removeEventListener(type, handler) {
+      handlers.get(type)?.delete(handler)
+    },
+    emit(type, event = {}) {
+      for (const handler of [...(handlers.get(type) || [])]) handler(event)
+    },
+  }
+}
+
+function makeFakeWorker() {
+  return Object.assign(makeEventTarget(), {
+    state: 'installing',
+    messages: [],
+    postMessage(message) { this.messages.push(message) },
+  })
+}
+
+async function flushUpdateTasks() {
+  await new Promise(resolve => setTimeout(resolve, 0))
+}
+
+function createUpdateHarness({ controlled = false, hidden = false } = {}) {
+  resetUpdateManagerForTests()
+  const reg = makeEventTarget()
+  Object.assign(reg, {
+    installing: null,
+    waiting: null,
+    updateCalls: 0,
+    update() {
+      this.updateCalls += 1
+      return Promise.resolve()
+    },
+  })
+  const sw = makeEventTarget()
+  Object.assign(sw, { controller: controlled ? {} : null, register: async () => reg })
+  const nav = { onLine: true, serviceWorker: sw }
+  const doc = makeEventTarget()
+  Object.assign(doc, { readyState: 'complete', visibilityState: hidden ? 'hidden' : 'visible' })
+  const winEvents = makeEventTarget()
+  const h = {
+    reg, sw, nav, doc, winEvents,
+    reloads: 0, applyTimers: [], intervalMs: null, intervalCb: null, intervalCleared: 0,
+    win: null,
+  }
+  h.win = Object.assign({}, winEvents, {
+    document: doc,
+    location: { reload() { h.reloads += 1 } },
+    setInterval(fn, ms) { h.intervalMs = ms; h.intervalCb = fn; return 1 },
+    clearInterval() { h.intervalCleared += 1 },
+    setTimeout(fn) { h.applyTimers.push(fn); return h.applyTimers.length },
+    clearTimeout() {},
+  })
+  h.start = async () => {
+    assert.equal(registerServiceWorker({ nav, win: h.win }), true)
+    await flushUpdateTasks()
+  }
+  h.installFirstWorker = () => {
+    const worker = makeFakeWorker()
+    reg.installing = worker
+    reg.emit('updatefound')
+    worker.state = 'installed'
+    reg.installing = null
+    reg.waiting = null
+    worker.emit('statechange')
+    sw.controller = {}
+    sw.emit('controllerchange')
+    return worker
+  }
+  h.installWaitingWorker = () => {
+    const worker = makeFakeWorker()
+    reg.installing = worker
+    reg.emit('updatefound')
+    reg.waiting = worker
+    reg.installing = null
+    worker.state = 'installed'
+    worker.emit('statechange')
+    return worker
+  }
+  h.controllerChanges = () => {
+    sw.controller = {}
+    sw.emit('controllerchange')
+  }
+  return h
+}
+
+test('update manager waits for activation and never reloads a visible idle page', async () => {
+  try {
+    const h = createUpdateHarness()
+    await h.start()
+    assert.ok(h.reg.updateCalls >= 1, 'registration checks for an update once')
+    h.installFirstWorker()
+    assert.equal(getUpdateState().ready, false, 'the first install claims quietly')
+    assert.equal(h.reloads, 0)
+
+    const states = []
+    const unsubscribe = subscribeUpdate(state => states.push(state))
+    const waiting = h.installWaitingWorker()
+    assert.deepEqual(getUpdateState(), {
+      ready: true, waiting: true, reloadNeeded: false, applying: false, dismissed: false, blockedReason: '',
+    })
+    assert.equal(waiting.messages.length, 0, 'a waiting worker is not activated on its own')
+    assert.equal(h.reloads, 0)
+    assert.ok(states.some(state => state.ready === true))
+    unsubscribe()
+  } finally {
+    resetUpdateManagerForTests()
+  }
+})
+
+test('playback blocks activation; a manual update activates once and reloads once', async () => {
+  try {
+    const h = createUpdateHarness({ controlled: true })
+    await h.start()
+    const waiting = h.installWaitingWorker()
+    setUpdateSafety({ playbackActive: true })
+    assert.equal(getUpdateState().blockedReason, 'playback')
+    assert.equal(applyUpdate(), false)
+    assert.equal(waiting.messages.length, 0)
+    h.doc.emit('visibilitychange')
+    await flushUpdateTasks()
+    assert.equal(waiting.messages.length, 0, 'hidden pages still wait while playback is active')
+
+    setUpdateSafety({ playbackActive: false })
+    assert.equal(getUpdateState().blockedReason, '')
+    assert.equal(waiting.messages.length, 0, 'a visible idle page waits for the user')
+    assert.equal(applyUpdate(), true)
+    assert.deepEqual(waiting.messages[0], { type: 'SKIP_WAITING' })
+    assert.equal(getUpdateState().applying, true)
+    h.controllerChanges()
+    assert.equal(getUpdateState().waiting, false)
+    assert.equal(getUpdateState().reloadNeeded, true)
+    assert.equal(getUpdateState().applying, false)
+    assert.equal(h.reloads, 1, 'the new controller reloads the page once')
+  } finally {
+    resetUpdateManagerForTests()
+  }
+})
+
+test('Local Files block a hidden update until the session ends', async () => {
+  try {
+    const h = createUpdateHarness({ controlled: true, hidden: true })
+    await h.start()
+    setUpdateSafety({ localFilesActive: true })
+    const waiting = h.installWaitingWorker()
+    assert.equal(getUpdateState().blockedReason, 'local-files')
+    assert.equal(waiting.messages.length, 0)
+    h.doc.emit('visibilitychange')
+    await flushUpdateTasks()
+    assert.equal(waiting.messages.length, 0)
+
+    setUpdateSafety({ localFilesActive: false })
+    assert.equal(waiting.messages.length, 1, 'a hidden idle page activates automatically')
+    assert.equal(waiting.messages[0].type, 'SKIP_WAITING')
+    h.controllerChanges()
+    assert.equal(h.reloads, 1)
+  } finally {
+    resetUpdateManagerForTests()
+  }
+})
+
+test('hidden idle pages activate automatically and defer the reload if playback starts', async () => {
+  try {
+    const h = createUpdateHarness({ controlled: true, hidden: true })
+    await h.start()
+    const waiting = h.installWaitingWorker()
+    assert.equal(waiting.messages.length, 1)
+    assert.equal(waiting.messages[0].type, 'SKIP_WAITING')
+    assert.equal(getUpdateState().applying, true)
+    h.doc.emit('visibilitychange')
+    await flushUpdateTasks()
+    assert.equal(waiting.messages.length, 1, 'activation is not requested twice')
+
+    setUpdateSafety({ playbackActive: true })
+    h.controllerChanges()
+    assert.equal(h.reloads, 0, 'controller change must not reload during playback')
+    assert.equal(getUpdateState().reloadNeeded, true)
+    assert.equal(getUpdateState().waiting, false)
+    assert.equal(getUpdateState().blockedReason, 'playback')
+
+    setUpdateSafety({ playbackActive: false })
+    assert.equal(h.reloads, 1, 'the requested reload happens when playback stops')
+  } finally {
+    resetUpdateManagerForTests()
+  }
+})
+
+test('a controller change from another tab asks for a reload instead of interrupting', async () => {
+  try {
+    const h = createUpdateHarness({ controlled: true })
+    await h.start()
+    h.installWaitingWorker()
+    setUpdateSafety({ playbackActive: true })
+    h.controllerChanges()
+    assert.equal(h.reloads, 0)
+    assert.equal(getUpdateState().reloadNeeded, true)
+    assert.equal(getUpdateState().waiting, false)
+    assert.equal(getUpdateState().blockedReason, 'playback')
+    assert.equal(applyUpdate(), false)
+
+    setUpdateSafety({ playbackActive: false })
+    assert.equal(h.reloads, 0, 'a visible page offers Reload instead of reloading')
+    assert.equal(getUpdateState().blockedReason, '')
+    const label = getUpdateState().reloadNeeded ? 'Reload' : 'Update now'
+    assert.equal(label, 'Reload')
+    assert.equal(applyUpdate(), true)
+    assert.equal(h.reloads, 1)
+  } finally {
+    resetUpdateManagerForTests()
+  }
+})
+
+test('Later suppresses the notice for that worker and a newer worker resets it', async () => {
+  try {
+    const h = createUpdateHarness({ controlled: true })
+    await h.start()
+    const first = h.installWaitingWorker()
+    dismissUpdate()
+    assert.equal(getUpdateState().dismissed, true)
+    assert.equal(getUpdateState().ready, true)
+    await checkForUpdate()
+    await flushUpdateTasks()
+    assert.equal(getUpdateState().dismissed, true, 'later checks do not prompt again')
+
+    first.state = 'redundant'
+    first.emit('statechange')
+    assert.equal(getUpdateState().ready, false)
+    h.reg.waiting = null
+    h.installWaitingWorker()
+    assert.equal(getUpdateState().ready, true)
+    assert.equal(getUpdateState().dismissed, false, 'a newer worker shows a fresh notice')
+  } finally {
+    resetUpdateManagerForTests()
+  }
+
+  try {
+    const h = createUpdateHarness({ controlled: true })
+    await h.start()
+    h.installWaitingWorker()
+    dismissUpdate()
+    assert.equal(getUpdateState().dismissed, true)
+    h.controllerChanges()
+    assert.equal(getUpdateState().reloadNeeded, true)
+    assert.equal(getUpdateState().dismissed, false, 'a forced controller change asks for reload again')
+    assert.equal(h.reloads, 0)
+  } finally {
+    resetUpdateManagerForTests()
+  }
+})
+
+test('update checks run on interval, visibility, online, and survive failures', async () => {
+  try {
+    const h = createUpdateHarness({ controlled: true })
+    await h.start()
+    assert.equal(UPDATE_CHECK_INTERVAL_MS, 60000)
+    assert.equal(h.intervalMs, 60000)
+    const initial = h.reg.updateCalls
+    assert.ok(initial >= 1)
+    h.intervalCb()
+    await flushUpdateTasks()
+    assert.equal(h.reg.updateCalls, initial + 1)
+    h.doc.emit('visibilitychange')
+    await flushUpdateTasks()
+    assert.equal(h.reg.updateCalls, initial + 2)
+    h.winEvents.emit('online')
+    await flushUpdateTasks()
+    assert.equal(h.reg.updateCalls, initial + 3)
+
+    h.nav.onLine = false
+    assert.equal(await checkForUpdate(), false)
+    assert.equal(h.reg.updateCalls, initial + 3)
+    h.nav.onLine = true
+    assert.equal(await checkForUpdate(), true)
+    assert.equal(h.reg.updateCalls, initial + 4)
+
+    h.reg.update = () => Promise.reject(new Error('offline'))
+    assert.equal(await checkForUpdate(), true)
+    assert.equal(await checkForUpdate(), true, 'a failed update check does not block later checks')
+  } finally {
+    resetUpdateManagerForTests()
+  }
+})
+
+test('an update that never activates returns to ready instead of hanging', async () => {
+  try {
+    const h = createUpdateHarness({ controlled: true })
+    await h.start()
+    const waiting = h.installWaitingWorker()
+    assert.equal(applyUpdate(), true)
+    assert.equal(getUpdateState().applying, true)
+    assert.equal(h.applyTimers.length, 1)
+    h.applyTimers[0]()
+    assert.equal(getUpdateState().applying, false)
+    assert.equal(getUpdateState().reloadNeeded, false)
+    assert.equal(getUpdateState().waiting, true)
+    assert.equal(getUpdateState().ready, true)
+    assert.equal(applyUpdate(), true)
+    assert.equal(waiting.messages.length, 2)
+  } finally {
+    resetUpdateManagerForTests()
   }
 })

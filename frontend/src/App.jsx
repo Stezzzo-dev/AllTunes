@@ -14,6 +14,9 @@ import {
   metadataForState, parseAppLocation, sanitizeDetailStack, searchPath,
 } from './routing.js'
 import { canInstallApp, promptInstallApp, subscribeInstall } from './pwa/install.js'
+import {
+  applyUpdate, dismissUpdate, getUpdateState, setUpdateSafety, subscribeUpdate,
+} from './pwa/register.js'
 import { PROVIDERS, PROVIDER_ORDER, DEFAULT_SEARCH_PROVIDER, resolveSearchProviderId, getTrackProvider, canProcessTrack, prepareTrack } from './providers/index.js'
 import { STARTER_SEARCHES, CURATED_PICKS } from './data/home.js'
 import Sidebar from './components/Sidebar.jsx'
@@ -115,6 +118,30 @@ async function searchExtras(provider, query, signal) {
   }
 }
 
+// Save local data only after the user changes it. The loaded value is never
+// written back on mount, so a new build cannot overwrite existing user data
+// with normalized defaults before the user makes an edit.
+function usePersistOnChange(save, value) {
+  const lastRef = useRef(null)
+  const hasValueRef = useRef(false)
+  useEffect(() => {
+    let serialized
+    try {
+      serialized = JSON.stringify(value)
+    } catch (error) {
+      serialized = String(value)
+    }
+    if (!hasValueRef.current) {
+      hasValueRef.current = true
+      lastRef.current = serialized
+      return
+    }
+    if (serialized === lastRef.current) return
+    lastRef.current = serialized
+    save(value)
+  }, [value])
+}
+
 export default function App() {
   // Restore the saved queue before the first render so the queue panel,
   // player bar, and Previous/Next start from the same session data.
@@ -154,6 +181,7 @@ export default function App() {
   const [showSound, setShowSound] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
   const [installReady, setInstallReady] = useState(() => canInstallApp())
+  const [appUpdate, setAppUpdate] = useState(() => getUpdateState())
   const [standalone, setStandalone] = useState(() => detectStandalone())
   const [themeId, setThemeId] = useState(loadTheme)
   const [audioPlaying, setAudioPlaying] = useState(false)
@@ -218,6 +246,8 @@ export default function App() {
   const audioLoadTimerRef = useRef(null)
   const localUrlsRef = useRef(new Set())
   const queueCycleRef = useRef(savedQueueRef.current.cycle)
+  const playlistsRef = useRef(playlists)
+  playlistsRef.current = playlists
   const searchAbortRef = useRef(null)
   const toastTimerRef = useRef(null)
   const lastPlaySourceRef = useRef('unknown')
@@ -329,6 +359,10 @@ export default function App() {
     setInstallReady(canInstallApp())
     setStandalone(detectStandalone())
   }), [])
+
+  // The update manager lives outside React so the service worker can finish
+  // installing even when no component is mounted. Only small notices reach state.
+  useEffect(() => subscribeUpdate(setAppUpdate), [])
   const lastAudioTimeRef = useRef(0)
   const manualSeekRef = useRef(false)
   const manualSeekTimerRef = useRef(null)
@@ -396,14 +430,23 @@ export default function App() {
     }
   }, [])
 
-  useEffect(() => { saveFavorites(favorites) }, [favorites])
-  useEffect(() => { saveRecent(recent) }, [recent])
-  useEffect(() => { savePlaylists(playlists) }, [playlists])
-  useEffect(() => { saveSearchHistory(searchHistory) }, [searchHistory])
+  usePersistOnChange(saveFavorites, favorites)
+  usePersistOnChange(saveRecent, recent)
+  usePersistOnChange(saveSearchHistory, searchHistory)
+  const savedQueueSlice = useMemo(() => ({ current, queue }), [current, queue])
+  // Local files use blob URLs, so the storage helper keeps only catalog tracks.
+  usePersistOnChange(state => saveQueueState({ ...state, cycle: queueCycleRef.current }), savedQueueSlice)
+
+  // Do not reload in the middle of playback, while audio is loading, or while
+  // session-only Local Files are loaded. Playlists are saved synchronously on
+  // each edit and are safe across a later refresh.
+  const localFilesLoaded = localLibrary.length > 0 || current?.source === 'local' || queue.some(track => track?.source === 'local')
   useEffect(() => {
-    // Local files use blob URLs, so the storage helper keeps only catalog tracks.
-    saveQueueState({ current, queue, cycle: queueCycleRef.current })
-  }, [current, queue])
+    setUpdateSafety({
+      playbackActive: Boolean(audioPlaying || audioLoading || youtubePlaying),
+      localFilesActive: localFilesLoaded,
+    })
+  }, [audioPlaying, audioLoading, youtubePlaying, localFilesLoaded])
 
   // Keep the dashboard snapshot fresh when the user switches pages mid-play.
   useEffect(() => {
@@ -1767,6 +1810,14 @@ export default function App() {
     )
   }
 
+  // Playlist edits save to the existing alltunes-playlists-v1 key immediately.
+  // Nothing is written during load, so deployments cannot overwrite older data.
+  function commitPlaylists(next) {
+    playlistsRef.current = next
+    setPlaylists(next)
+    savePlaylists(next)
+  }
+
   function createPlaylist(name, firstTrack) {
     const clean = normalizePlaylistName(name)
     if (!clean) return null
@@ -1776,32 +1827,34 @@ export default function App() {
     const track = toCatalogTrack(firstTrack)
     if (track) tracks.push(track)
 
-    setPlaylists(old => [{ id, name: clean, tracks, createdAt: Date.now() }, ...old])
+    commitPlaylists([{ id, name: clean, tracks, createdAt: Date.now() }, ...playlistsRef.current])
     return id
   }
 
   function renamePlaylist(id, name) {
     const clean = normalizePlaylistName(name)
     if (!clean) return false
-    setPlaylists(old => old.map(playlist => (
+    commitPlaylists(playlistsRef.current.map(playlist => (
       playlist.id === id ? { ...playlist, name: clean } : playlist
     )))
     return true
   }
 
   function deletePlaylist(id) {
-    setPlaylists(old => old.filter(playlist => playlist.id !== id))
+    const next = playlistsRef.current.filter(playlist => playlist.id !== id)
+    if (next.length === playlistsRef.current.length) return
+    commitPlaylists(next)
   }
 
   function addTrackToPlaylist(id, item) {
     const track = toCatalogTrack(item)
     if (!track) return false
 
-    const target = playlists.find(playlist => playlist.id === id)
+    const target = playlistsRef.current.find(playlist => playlist.id === id)
     if (!target || target.tracks.some(saved => saved.id === track.id)) return false
 
-    setPlaylists(old => old.map(playlist => (
-      playlist.id === id && !playlist.tracks.some(saved => saved.id === track.id)
+    commitPlaylists(playlistsRef.current.map(playlist => (
+      playlist.id === id
         ? { ...playlist, tracks: [...playlist.tracks, track] }
         : playlist
     )))
@@ -1809,7 +1862,7 @@ export default function App() {
   }
 
   function removeTrackFromPlaylist(id, trackId) {
-    setPlaylists(old => old.map(playlist => (
+    commitPlaylists(playlistsRef.current.map(playlist => (
       playlist.id === id
         ? { ...playlist, tracks: playlist.tracks.filter(track => track.id !== trackId) }
         : playlist
@@ -2976,6 +3029,32 @@ export default function App() {
         onPlayEmbedded={playInEmbedded}
         onRetryAudio={actions.retryAudio}
       />
+
+      {appUpdate.ready && !appUpdate.dismissed && (
+        <div className="update-banner" role="region" aria-label="Application update">
+          <span className="update-copy" role="status" aria-live="polite">
+            {appUpdate.blockedReason === 'playback'
+              ? (appUpdate.reloadNeeded
+                ? 'Update ready. Reload after playback stops.'
+                : 'New version ready. It will install after playback stops.')
+              : appUpdate.blockedReason === 'local-files'
+                ? 'New version ready. Finish with Local Files to update.'
+                : appUpdate.applying
+                  ? 'Installing update…'
+                  : appUpdate.reloadNeeded
+                    ? 'Update ready. Reload to use the new version.'
+                    : 'A new version of AllTunes is ready.'}
+          </span>
+          {!appUpdate.blockedReason && !appUpdate.applying && (
+            <button type="button" className="update-action" onClick={() => applyUpdate()}>
+              {appUpdate.reloadNeeded ? 'Reload' : 'Update now'}
+            </button>
+          )}
+          {!appUpdate.applying && (
+            <button type="button" className="update-dismiss" onClick={() => dismissUpdate()}>Later</button>
+          )}
+        </div>
+      )}
 
       {toast && <div className="player-toast" role="status">{toast}</div>}
 

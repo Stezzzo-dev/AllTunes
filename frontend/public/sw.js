@@ -2,9 +2,13 @@
 // Caches the app shell and versioned build assets for fast launches and a clear
 // offline message. It never intercepts API calls, audio/video requests or
 // cross-origin requests. Range requests stay untouched so stream seeking works.
+//
+// Updates are installed in the background and wait until the page asks for
+// activation. The old page keeps its matching cache while a new worker is
+// waiting, so a mixture of two frontend versions is never served.
 
 const CACHE_PREFIX = 'alltunes-shell-'
-// Vite replaces this placeholder with a hash of the build's asset manifest.
+// Vite replaces this placeholder with a hash of the build's asset manifest and index.html.
 const BUILD_ID = '__ALLTUNES_BUILD_ID__'
 const CACHE_NAME = `${CACHE_PREFIX}v3-${BUILD_ID}`
 const APP_SHELL = [
@@ -18,35 +22,24 @@ const APP_SHELL = [
   '/icons/icon-maskable-512.png',
 ]
 
-// Cache the hashed JS/CSS files referenced by the current index.html and the
-// build's asset manifest (which includes lazy-loaded chunks and fonts) so the
-// installed app can still open every view when the device is offline after a
-// first visit.
+// Cache every hashed asset referenced by this build, including lazy chunks and
+// fonts. A failed download fails the install so the previous complete cache
+// stays active and the browser retries on a later update check.
 async function precacheBuildAssets() {
-  try {
-    const response = await fetch('/index.html', { cache: 'no-store' })
-    if (!response.ok) return
-    const html = await response.text()
-    const assets = new Set(Array.from(html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g), match => match[1]))
-    try {
-      const manifestResponse = await fetch('/asset-manifest.json', { cache: 'no-store' })
-      if (manifestResponse.ok) {
-        const files = await manifestResponse.json()
-        if (Array.isArray(files)) {
-          for (const file of files) {
-            if (typeof file === 'string' && file.startsWith('assets/')) assets.add(`/${file}`)
-          }
-        }
-      }
-    } catch (manifestError) {
-      // Older builds have no manifest; the shell assets still cache below.
-    }
-    if (!assets.size) return
-    const cache = await caches.open(CACHE_NAME)
-    await cache.addAll(Array.from(assets))
-  } catch (error) {
-    // The app shell is still valid; assets are cached on the next online visit.
+  const response = await fetch('/index.html', { cache: 'no-store' })
+  if (!response.ok) throw new Error(`Could not fetch index.html (${response.status}).`)
+  const html = await response.text()
+  const assets = new Set(Array.from(html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g), match => match[1]))
+  const manifestResponse = await fetch('/asset-manifest.json', { cache: 'no-store' })
+  if (!manifestResponse.ok) throw new Error(`Could not fetch asset manifest (${manifestResponse.status}).`)
+  const files = await manifestResponse.json()
+  if (!Array.isArray(files)) throw new Error('The asset manifest is not a list.')
+  for (const file of files) {
+    if (typeof file === 'string' && file.startsWith('assets/')) assets.add(`/${file}`)
   }
+  if (!assets.size) throw new Error('The build lists no assets to cache.')
+  const cache = await caches.open(CACHE_NAME)
+  await cache.addAll(Array.from(assets))
 }
 
 self.addEventListener('install', event => {
@@ -54,7 +47,6 @@ self.addEventListener('install', event => {
     caches.open(CACHE_NAME)
       .then(cache => cache.addAll(APP_SHELL))
       .then(() => precacheBuildAssets())
-      .then(() => self.skipWaiting())
   )
 })
 
@@ -68,6 +60,16 @@ self.addEventListener('activate', event => {
       ))
       .then(() => self.clients.claim())
   )
+})
+
+// A page can ask a waiting worker to activate after the update manager checks
+// playback, Local Files, and visibility. Workers never activate on their own
+// while an older client is still open.
+self.addEventListener('message', event => {
+  const data = event.data || {}
+  if (data.type !== 'SKIP_WAITING') return
+  const activation = self.skipWaiting()
+  if (typeof event.waitUntil === 'function') event.waitUntil(activation)
 })
 
 self.addEventListener('fetch', event => {
@@ -101,11 +103,10 @@ self.addEventListener('fetch', event => {
   }
 })
 
-// Show the cached app shell immediately on repeat visits and refresh it in the
-// background. A changed sw.js (new BUILD_ID) installs fresh assets and removes
-// the previous cache, so stale JavaScript or CSS is not kept indefinitely.
+// Use this build's cached shell while it is controlled by this worker. A new
+// deployment installs a separate worker and cache; the old shell is not
+// overwritten with HTML that points at a newer, incompatible build.
 async function handleNavigation(event) {
-  const request = event.request
   const cache = await caches.open(CACHE_NAME)
   let cached = null
   try {
@@ -113,29 +114,21 @@ async function handleNavigation(event) {
   } catch (error) {
     cached = null
   }
-  const offlineResponse = () => new Response('AllTunes is offline. Connect to the internet and try again.', {
-    status: 503,
-    headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-  })
-  const refresh = fetch(request).then(response => {
+  if (cached) return cached
+
+  try {
+    const response = await fetch(event.request)
     if (response && response.ok) {
       cache.put('/index.html', response.clone()).catch(() => {})
       return response
     }
-    // A gateway error from Funnel means Flask is not answering. Use the cached
-    // shell so the app can show its own retry messages instead of a bare 502.
-    if (response && (response.status === 502 || response.status === 503 || response.status === 504) && cached) {
-      return cached
-    }
     return response
-  }).catch(() => cached || offlineResponse())
-
-  if (cached) {
-    // Keep the worker alive long enough to update /index.html for the next visit.
-    event.waitUntil(refresh.then(() => undefined).catch(() => undefined))
-    return cached
+  } catch (error) {
+    return new Response('AllTunes is offline. Connect to the internet and try again.', {
+      status: 503,
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+    })
   }
-  return refresh
 }
 
 async function cacheFirst(request) {
