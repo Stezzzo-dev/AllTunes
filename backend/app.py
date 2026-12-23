@@ -1,3 +1,4 @@
+import ipaddress
 import logging
 import os
 import re
@@ -15,6 +16,8 @@ from flask_cors import CORS
 from markupsafe import escape as html_escape
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.serving import WSGIRequestHandler
+
+from rate_limit import RateLimitRule, TokenBucketRateLimiter
 
 load_dotenv()
 app = Flask(__name__)
@@ -57,6 +60,99 @@ FRONTEND_ORIGINS = [
     if origin.strip()
 ]
 CORS(app, resources={r"/api/*": {"origins": FRONTEND_ORIGINS}})
+
+
+# ---- API rate limits ----
+# Flask listens only on loopback. Tailscale Funnel and Render's proxy replace
+# X-Forwarded-For with the public client address; ProxyFix takes the right-most
+# entry, so a public client cannot choose or append its own bucket key. The
+# buckets are in memory: one Flask process here and one Gunicorn worker on
+# Render. Limits are per client address; normal search and playback stay well
+# below them, while repeated automated calls receive HTTP 429 with Retry-After.
+def _rate_limit_number(name, default):
+    try:
+        value = float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        value = float(default)
+    return max(1.0, value)
+
+
+RATE_LIMIT_ENABLED = os.getenv("RATE_LIMIT_ENABLED", "1").strip().lower() not in {"0", "false", "no", "off"}
+_RATE_LIMIT_FULL_AUDIO_COST = 4.0
+_RATE_LIMIT_MESSAGES = {
+    "search": "Too many searches or music lookups from this connection. Wait a moment and try again.",
+    "audio": "AllTunes is receiving too many audio requests from this connection. Wait a moment, then press Retry, or use the video player.",
+    "status": "Too many status requests from this connection. Wait a moment and try again.",
+}
+_rate_limiter = TokenBucketRateLimiter({
+    "search": RateLimitRule(
+        _rate_limit_number("RATE_LIMIT_SEARCH_BURST", 40),
+        _rate_limit_number("RATE_LIMIT_SEARCH_PER_MINUTE", 30),
+    ),
+    "audio": RateLimitRule(
+        _rate_limit_number("RATE_LIMIT_AUDIO_BURST", 80),
+        _rate_limit_number("RATE_LIMIT_AUDIO_PER_MINUTE", 60),
+    ),
+    "status": RateLimitRule(
+        _rate_limit_number("RATE_LIMIT_STATUS_BURST", 120),
+        _rate_limit_number("RATE_LIMIT_STATUS_PER_MINUTE", 120),
+    ),
+})
+
+
+def _rate_limit_scope(path):
+    if path.startswith("/api/ytmusic/audio/"):
+        return "audio"
+    if path in {"/api/search", "/api/ytmusic/search", "/api/ytmusic/trending"} or path.startswith((
+        "/api/ytmusic/artist/",
+        "/api/ytmusic/collection/",
+        "/api/ytmusic/library/",
+        "/api/ytmusic/stream/",
+    )):
+        return "search"
+    if path in {"/api/health", "/api/ytmusic/status"}:
+        return "status"
+    return None
+
+
+def _rate_limit_client_key():
+    address = (request.remote_addr or "").strip()
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError:
+        return (address or "unknown")[:64]
+    if isinstance(parsed, ipaddress.IPv6Address):
+        if parsed.ipv4_mapped is not None:
+            return str(parsed.ipv4_mapped)
+        # One IPv6 subscriber usually controls a /64, so rotating addresses in
+        # that prefix must not create a fresh bucket for every request.
+        return str(ipaddress.ip_network(f"{parsed}/64", strict=False))
+    return str(parsed)
+
+
+@app.before_request
+def enforce_rate_limits():
+    if not RATE_LIMIT_ENABLED or request.method == "OPTIONS":
+        return None
+    scope = _rate_limit_scope(request.path)
+    if scope is None:
+        return None
+    cost = 1.0
+    if scope == "audio" and not (request.headers.get("Range") or "").strip():
+        # One full-file request relays several 1 MiB upstream ranges.
+        cost = _RATE_LIMIT_FULL_AUDIO_COST
+    allowed, retry_after = _rate_limiter.consume(scope, _rate_limit_client_key(), cost=cost)
+    if allowed:
+        return None
+    response = jsonify({
+        "error": _RATE_LIMIT_MESSAGES[scope],
+        "code": "rate_limited",
+        "retryAfter": retry_after,
+    })
+    response.status_code = 429
+    response.headers["Retry-After"] = str(retry_after)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.after_request
@@ -602,7 +698,7 @@ def health():
 
 @app.get("/api/search")
 def search():
-    q = request.args.get("q", "").strip()
+    q = _clean_query(request.args.get("q", ""))
     if not q:
         return jsonify({"items": [], "message": "Enter a search term."})
     if not YOUTUBE_API_KEY:
