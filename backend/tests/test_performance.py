@@ -8,6 +8,7 @@ import gzip
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -137,6 +138,90 @@ class CompressionAndCacheTests(unittest.TestCase):
             self.assertNotIn("Content-Encoding", result.headers)
             self.assertEqual(result.headers["Cache-Control"], "no-store")
             self.assertEqual(result.data, b"a" * 4096)
+
+
+class FakeSearchResponse:
+    def __init__(self, data):
+        self._data = data
+        self.status_code = 200
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return self._data
+
+
+class FakeSearchSession:
+    def __init__(self, response):
+        self.response = response
+        self.calls = []
+
+    def get(self, url, **kwargs):
+        self.calls.append({"url": url, **kwargs})
+        return self.response
+
+
+class SearchCacheAndConnectionTests(unittest.TestCase):
+    def setUp(self):
+        original_enabled = backend.RATE_LIMIT_ENABLED
+        backend.RATE_LIMIT_ENABLED = False
+        self.addCleanup(lambda: setattr(backend, "RATE_LIMIT_ENABLED", original_enabled))
+        self.client = backend.app.test_client()
+
+    def test_http_session_is_shared_between_request_threads(self):
+        first = backend._http_session()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            second = pool.submit(backend._http_session).result()
+        self.assertIs(first, second)
+
+    def test_ytmusic_client_is_shared_between_request_threads(self):
+        session = object()
+        created = []
+
+        class FakeYTMusic:
+            def __init__(self, *args, **kwargs):
+                created.append((args, kwargs))
+
+        with mock.patch.object(backend, "YTMusic", FakeYTMusic), \
+                mock.patch.object(backend, "YTMUSIC_AVAILABLE", True), \
+                mock.patch.object(backend, "YTMUSIC_ENABLED", True), \
+                mock.patch.object(backend, "YTMUSIC_AUTH_FILE", ""), \
+                mock.patch.object(backend, "_ytmusic_client", None), \
+                mock.patch.object(backend, "_ytmusic_client_mode", None), \
+                mock.patch.object(backend, "_http_session", return_value=session):
+            first = backend._get_ytmusic()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                second = pool.submit(backend._get_ytmusic).result()
+        self.assertIs(first, second)
+        self.assertEqual(len(created), 1)
+        self.assertIs(created[0][1]["requests_session"], session)
+
+    def test_video_search_reuses_cached_response(self):
+        payload = {
+            "items": [{
+                "id": {"videoId": "abc12345678"},
+                "snippet": {
+                    "title": "Phase 10 search",
+                    "channelTitle": "AllTunes Test",
+                    "thumbnails": {"default": {"url": "https://example.invalid/thumb.jpg"}},
+                    "publishedAt": "2026-01-01T00:00:00Z",
+                },
+            }],
+            "nextPageToken": "next-token",
+        }
+        session = FakeSearchSession(FakeSearchResponse(payload))
+        with mock.patch.object(backend, "_http_session", return_value=session), \
+                mock.patch.object(backend, "YOUTUBE_API_KEY", "test-key"), \
+                mock.patch.object(backend, "_search_cache", backend._ResponseCache(180, 128)):
+            first = self.client.get("/api/search?q=phase10%20cache%20probe")
+            second = self.client.get("/api/search?q=phase10%20cache%20probe")
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(first.get_json(), second.get_json())
+        self.assertEqual(len(session.calls), 1)
+        self.assertEqual(session.calls[0]["params"]["q"], "phase10 cache probe music")
+        self.assertEqual(first.headers["Cache-Control"], backend._PUBLIC_API_CACHE_CONTROL)
 
 
 if __name__ == "__main__":

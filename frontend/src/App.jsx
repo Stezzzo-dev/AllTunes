@@ -738,7 +738,10 @@ export default function App() {
   }, [html5Current, current?.id])
 
   // Trending charts for the Home view come from the provider that offers them.
+  // Other routes do not request the chart, so search and library loads do not
+  // compete with an unseen Home request.
   useEffect(() => {
+    if (activeTab !== 'Home') return undefined
     if (!HOME_TRENDING_PROVIDER) {
       setTrending({ status: 'error', items: [], error: 'Trending music is not available from the current providers.' })
       return undefined
@@ -755,7 +758,7 @@ export default function App() {
         setTrending({ status: 'error', items: [], error: error?.message || 'Could not load trending tracks.' })
       })
     return () => controller.abort()
-  }, [trendingChart, trendingReload])
+  }, [activeTab, trendingChart, trendingReload])
 
   // "Picked for you": more tracks from the most recent artist in the library.
   useEffect(() => {

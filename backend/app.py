@@ -399,8 +399,11 @@ _PLAYER_CLIENTS = [
     },
 ]
 
-_ytmusic_state = threading.local()
-_http_state = threading.local()
+_ytmusic_client = None
+_ytmusic_client_mode = None
+_ytmusic_client_lock = threading.Lock()
+_shared_http_session = None
+_http_session_lock = threading.Lock()
 _stream_cache = {}
 _stream_cache_lock = threading.Lock()
 _trending_state = {}
@@ -482,10 +485,16 @@ class _ResponseCache:
 
 
 def _http_session():
-    session = getattr(_http_state, "session", None)
+    # The local Flask server handles each request on a new thread. One shared
+    # session keeps the upstream TCP/TLS connection pools alive across requests
+    # instead of paying a new handshake for every byte range and search.
+    global _shared_http_session
+    session = _shared_http_session
     if session is None:
-        session = _TimeoutSession(timeout=(8, 15))
-        _http_state.session = session
+        with _http_session_lock:
+            if _shared_http_session is None:
+                _shared_http_session = _TimeoutSession(timeout=(8, 15))
+            session = _shared_http_session
     return session
 
 
@@ -515,24 +524,28 @@ def _get_ytmusic():
             "Music is switched off on the backend. Set YTMUSIC_ENABLED=1 in backend/.env and restart Flask.",
             503,
         )
+    global _ytmusic_client, _ytmusic_client_mode
     auth_mode = _ytmusic_auth_mode()
-    client = getattr(_ytmusic_state, "client", None)
-    if client is not None and getattr(_ytmusic_state, "auth_mode", None) == auth_mode:
+    client = _ytmusic_client
+    if client is not None and _ytmusic_client_mode == auth_mode:
         return client
-    try:
-        session = _TimeoutSession(timeout=(8, 15))
-        if auth_mode == "browser":
-            # Browser-cookie style auth file made with `ytmusicapi browser`.
-            client = YTMusic(YTMUSIC_AUTH_FILE, language="en", requests_session=session)
-        else:
-            # Unauthenticated public Innertube session: no account or cookies needed.
-            client = YTMusic(language="en", requests_session=session)
-    except Exception as error:
-        detail = str(error).strip()[:160]
-        raise YtMusicProblem(f"Could not start the music session. {detail}".strip(), 503)
-    _ytmusic_state.client = client
-    _ytmusic_state.auth_mode = auth_mode
-    return client
+    session = _http_session()
+    with _ytmusic_client_lock:
+        if _ytmusic_client is not None and _ytmusic_client_mode == auth_mode:
+            return _ytmusic_client
+        try:
+            if auth_mode == "browser":
+                # Browser-cookie style auth file made with `ytmusicapi browser`.
+                client = YTMusic(YTMUSIC_AUTH_FILE, language="en", requests_session=session)
+            else:
+                # Unauthenticated public Innertube session: no account or cookies needed.
+                client = YTMusic(language="en", requests_session=session)
+        except Exception as error:
+            detail = str(error).strip()[:160]
+            raise YtMusicProblem(f"Could not start the music session. {detail}".strip(), 503)
+        _ytmusic_client = client
+        _ytmusic_client_mode = auth_mode
+        return client
 
 
 def _run_ytmusic(action, default_message):
@@ -794,6 +807,10 @@ def search():
             "error": "Video search is not configured.",
             "help": "Copy backend/.env.example to backend/.env and add your video search API key."
         }), 503
+    cache_key = ("videos", q.casefold())
+    cached = _search_cache.get(cache_key)
+    if cached is not None:
+        return jsonify(cached)
 
     params = {
         "part": "snippet",
@@ -832,7 +849,10 @@ def search():
                 "publishedAt": snippet.get("publishedAt"),
                 "url": f"https://www.youtube.com/watch?v={video_id}",
             })
-        return jsonify({"items": items, "nextPageToken": data.get("nextPageToken")})
+        return _cached_json(_search_cache, cache_key, {
+            "items": items,
+            "nextPageToken": data.get("nextPageToken"),
+        })
     except requests.HTTPError:
         try:
             detail = response.json().get("error", {}).get("message", "Video search request failed.")
