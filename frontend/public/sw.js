@@ -99,6 +99,14 @@ async function handleNavigation(request) {
     if (response && response.ok) {
       const copy = response.clone()
       cache.put('/index.html', copy).catch(() => {})
+      return response
+    }
+    // A gateway error from Funnel means Flask is not answering. Open the
+    // cached app shell so the app can show its own retry messages instead of
+    // a bare 502 page. Real 404s and other responses still pass through.
+    if (response && (response.status === 502 || response.status === 503 || response.status === 504)) {
+      const cached = (await cache.match('/index.html')) || (await cache.match('/'))
+      if (cached) return cached
     }
     return response
   } catch (error) {

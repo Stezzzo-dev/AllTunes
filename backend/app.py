@@ -14,6 +14,7 @@ from flask import Flask, Response, jsonify, request, send_file, stream_with_cont
 from flask_cors import CORS
 from markupsafe import escape as html_escape
 from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.serving import WSGIRequestHandler
 
 load_dotenv()
 app = Flask(__name__)
@@ -62,6 +63,8 @@ CORS(app, resources={r"/api/*": {"origins": FRONTEND_ORIGINS}})
 def add_security_headers(response):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Content-Security-Policy", "frame-ancestors 'none'")
     if request.is_secure:
         response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
     return response
@@ -1673,6 +1676,18 @@ def serve_frontend(path):
     return Response(html, status=200, mimetype="text/html", headers={"Cache-Control": "no-cache"})
 
 
+class _AllTunesRequestHandler(WSGIRequestHandler):
+    """Do not expose the server or Python version in the Server header."""
+
+    def version_string(self):
+        return "AllTunes"
+
+
 if __name__ == "__main__":
     debug = os.getenv("FLASK_DEBUG", "1").strip().lower() not in {"0", "false", "no", "off"}
-    app.run(host=os.getenv("HOST", "127.0.0.1"), port=int(os.getenv("PORT", "5000")), debug=debug)
+    app.run(
+        host=os.getenv("HOST", "127.0.0.1"),
+        port=int(os.getenv("PORT", "5000")),
+        debug=debug,
+        request_handler=_AllTunesRequestHandler,
+    )

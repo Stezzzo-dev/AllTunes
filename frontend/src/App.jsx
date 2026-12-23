@@ -538,13 +538,19 @@ export default function App() {
       if (track?.source === 'local' && track.audioUrl) live.add(track.audioUrl)
     }
 
+    // The local library can hold files from several picker batches. Keep each
+    // listed file's URL alive until it leaves the library (or the app closes).
+    for (const track of localLibrary) {
+      if (track?.source === 'local' && track.audioUrl) live.add(track.audioUrl)
+    }
+
     for (const url of Array.from(localUrlsRef.current)) {
       if (!live.has(url)) {
         URL.revokeObjectURL(url)
         localUrlsRef.current.delete(url)
       }
     }
-  }, [current, queue])
+  }, [current, queue, localLibrary])
 
   const currentProvider = getTrackProvider(current)
   const currentSourceName = currentProvider?.name || ''

@@ -44,15 +44,15 @@ function TopBar({
         <i className={soundEnabled ? 'engine-dot on' : 'engine-dot'} />
       </button>
 
-      <button
-        type="button"
+      <span
         className="notification-button"
-        title={apiReady ? 'Alltunes is connected' : 'Connection status'}
-        aria-label="Connection status"
+        role="img"
+        title={apiReady ? 'AllTunes is connected' : 'Connection status'}
+        aria-label={apiReady ? 'AllTunes is connected' : 'Connection status'}
       >
-        <Bell size={21} />
-        <span className={apiReady ? 'status-dot ready' : 'status-dot'} />
-      </button>
+        <Bell size={21} aria-hidden="true" />
+        <span className={apiReady ? 'status-dot ready' : 'status-dot'} aria-hidden="true" />
+      </span>
 
       {/* Small screens hide the sidebar footer, so Settings gets a top bar entry there. */}
       <button

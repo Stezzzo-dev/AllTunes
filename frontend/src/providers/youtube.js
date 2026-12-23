@@ -3,6 +3,8 @@
 // Playback uses YouTube's official embedded iframe player.
 // Audio stays inside the cross-origin player, so the Sound Engine cannot process it.
 
+import { requestJson } from '../api.js'
+
 export const youtubeProvider = {
   id: 'youtube',
   name: 'Videos',
@@ -25,20 +27,12 @@ export const youtubeProvider = {
   },
 
   async search(query, { apiBase, signal } = {}) {
-    let response
-    try {
-      response = await fetch(`${apiBase}/search?q=${encodeURIComponent(query)}`, { signal })
-    } catch (error) {
-      if (error?.name === 'AbortError') throw error
-      throw new Error('Could not reach the search service. Check your connection and try again.')
-    }
-
-    let data = {}
-    try {
-      data = await response.json()
-    } catch (parseError) {
-      data = {}
-    }
+    const { response, data } = await requestJson(`/search?q=${encodeURIComponent(query)}`, {
+      base: apiBase,
+      signal,
+      timeoutMessage: 'The search service took too long to answer. Check your connection and try again.',
+      networkMessage: 'Could not reach the search service. Check your connection and try again.',
+    })
 
     if (!response.ok) {
       throw new Error(data.error || data.help || 'Search failed.')
