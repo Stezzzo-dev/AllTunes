@@ -1,9 +1,11 @@
 import { memo, useEffect, useRef, useState } from 'react'
 import {
-  Heart, ListMusic, Play, Plus, X, Trash2, Pencil, ArrowLeft, Search, ChevronRight, Music2
+  Heart, ListMusic, Play, Plus, X, Trash2, Pencil, ArrowLeft, Search, ChevronRight, Music2,
+  Download, Upload, AlertTriangle,
 } from 'lucide-react'
 import TrackRow from './TrackRow.jsx'
 import Artwork from './Artwork.jsx'
+import { parsePlaylistBackup, planPlaylistImport } from '../data/library.js'
 
 const TABS = ['liked', 'playlists']
 
@@ -24,6 +26,8 @@ function LibraryView({
   onDeletePlaylist,
   onRemoveFromPlaylist,
   onAddTrackToPlaylist,
+  onExportPlaylists,
+  onImportPlaylists,
   onPlayPlaylist,
   onPlayFavorites,
   onOpenArtist,
@@ -36,8 +40,13 @@ function LibraryView({
   const [renameValue, setRenameValue] = useState('')
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [filter, setFilter] = useState('')
+  const [importPreview, setImportPreview] = useState(null)
+  const [importMode, setImportMode] = useState('merge')
+  const [importError, setImportError] = useState('')
+  const [importBusy, setImportBusy] = useState(false)
   const newNameRef = useRef(null)
   const renameRef = useRef(null)
+  const importInputRef = useRef(null)
 
   // Keep the URL in step with tab, playlist, and create actions so a refresh
   // or shared link opens the same library view. Route-driven intent changes
@@ -57,6 +66,9 @@ function LibraryView({
     setNewName('')
     setRenaming(false)
     setConfirmDelete(false)
+    setImportPreview(null)
+    setImportMode('merge')
+    setImportError('')
     if (intent.create) {
       window.setTimeout(() => newNameRef.current?.focus(), 30)
     }
@@ -135,11 +147,74 @@ function LibraryView({
 
   function handleDelete() {
     if (!selected) return
-    onDeletePlaylist(selected.id)
+    if (onDeletePlaylist(selected.id) === false) return
     closePlaylist()
   }
 
+  function openImportPicker() {
+    if (importBusy) return
+    setImportError('')
+    importInputRef.current?.click()
+  }
+
+  async function handleImportFile(event) {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) return
+    setImportBusy(true)
+    setImportError('')
+    setImportPreview(null)
+    try {
+      const parsed = parsePlaylistBackup(await file.text(), { byteLength: file.size })
+      if (!parsed.ok) {
+        setImportError(parsed.error)
+        return
+      }
+      setImportPreview({
+        fileName: file.name || 'playlist backup',
+        playlists: parsed.playlists,
+        summary: parsed.summary,
+      })
+      setImportMode('merge')
+    } catch (error) {
+      setImportError('Could not read this file. Try again.')
+    } finally {
+      setImportBusy(false)
+    }
+  }
+
+  function cancelImport() {
+    if (importBusy) return
+    setImportPreview(null)
+    setImportError('')
+    setImportMode('merge')
+  }
+
+  function confirmImport() {
+    if (!importPreview || importBusy) return
+    if (importMode === 'merge' && !importPreview.playlists.length) return
+    setImportBusy(true)
+    setImportError('')
+    let result
+    try {
+      result = onImportPlaylists(importPreview.playlists, importMode)
+    } catch (error) {
+      result = { ok: false, error: 'Could not import playlists. Try again.' }
+    }
+    setImportBusy(false)
+    if (!result?.ok) {
+      setImportError(result?.error || 'Could not import playlists. Try again.')
+      return
+    }
+    setImportPreview(null)
+    setImportMode('merge')
+  }
+
   const selected = selectedId ? playlists.find(playlist => playlist.id === selectedId) || null : null
+  const importPlan = importPreview ? planPlaylistImport(playlists, importPreview.playlists, importMode) : null
+  const regeneratedIds = importPreview && importPlan
+    ? importPreview.summary.duplicateIds + importPlan.renamedIds
+    : 0
   const normalizedFilter = filter.trim().toLowerCase()
   const visibleFavorites = normalizedFilter
     ? favorites.filter(item => `${item.title} ${item.channel || ''}`.toLowerCase().includes(normalizedFilter))
@@ -269,10 +344,120 @@ function LibraryView({
           ) : (
             <div className="library-toolbar">
               <p className="library-hint">Group your favorite tracks into playlists.</p>
-              <button type="button" className="library-action primary" onClick={openCreateForm}>
-                <Plus size={15} /> New playlist
-              </button>
+              <div className="playlist-backup-actions">
+                <input
+                  ref={importInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  onChange={handleImportFile}
+                  hidden
+                />
+                <button type="button" className="library-action" onClick={openImportPicker} disabled={importBusy}>
+                  <Upload size={14} /> {importBusy ? 'Reading…' : 'Import'}
+                </button>
+                <button
+                  type="button"
+                  className="library-action"
+                  onClick={onExportPlaylists}
+                  disabled={!playlists.length || importBusy}
+                  title={playlists.length ? 'Download a playlist backup file' : 'Create a playlist first'}
+                >
+                  <Download size={14} /> Export
+                </button>
+                <button type="button" className="library-action primary" onClick={openCreateForm}>
+                  <Plus size={15} /> New playlist
+                </button>
+              </div>
             </div>
+          )}
+
+          {importError && !importPreview && (
+            <p className="playlist-import-error" role="alert"><AlertTriangle size={15} /> {importError}</p>
+          )}
+
+          {importPreview && importPlan && (
+            <section className="playlist-import-preview" aria-labelledby="playlist-import-title">
+              <div className="playlist-import-head">
+                <div>
+                  <p className="eyebrow">Backup file</p>
+                  <h3 id="playlist-import-title">Import preview</h3>
+                  <p className="library-hint">{importPreview.fileName}</p>
+                </div>
+              </div>
+
+              <p className="playlist-import-counts">
+                <b>{countLabel(importPreview.summary.playlistCount, 'playlist', 'playlists')}</b>
+                <span> and {countLabel(importPreview.summary.trackCount)} in this file.</span>
+              </p>
+              {(importPreview.summary.removedTracks > 0 || regeneratedIds > 0) && (
+                <p className="library-hint">
+                  {importPreview.summary.removedTracks > 0
+                    ? `${countLabel(importPreview.summary.removedTracks)} will be skipped because they are unsupported, invalid, or repeated. `
+                    : ''}
+                  {regeneratedIds > 0
+                    ? `${countLabel(regeneratedIds, 'playlist ID', 'playlist IDs')} will get a new ID to avoid a conflict.`
+                    : ''}
+                </p>
+              )}
+
+              <div className="playlist-import-modes" role="group" aria-label="Import mode">
+                <button
+                  type="button"
+                  className={importMode === 'merge' ? 'playlist-import-mode active' : 'playlist-import-mode'}
+                  aria-pressed={importMode === 'merge'}
+                  onClick={() => setImportMode('merge')}
+                >
+                  <b>Merge</b>
+                  <span>Keep current playlists and add the imported ones.</span>
+                </button>
+                <button
+                  type="button"
+                  className={importMode === 'replace' ? 'playlist-import-mode active danger' : 'playlist-import-mode'}
+                  aria-pressed={importMode === 'replace'}
+                  onClick={() => setImportMode('replace')}
+                >
+                  <b>Replace</b>
+                  <span>Delete current playlists and use only this file.</span>
+                </button>
+              </div>
+
+              {importMode === 'merge' ? (
+                <p className="library-hint">
+                  Your {countLabel(playlists.length, 'current playlist', 'current playlists')} stay unchanged.{' '}
+                  {importPlan.addedCount > 0
+                    ? `${countLabel(importPlan.addedCount, 'imported playlist', 'imported playlists')} will be added after them.`
+                    : 'This file has no playlists to add.'}
+                </p>
+              ) : (
+                <p className="playlist-import-warning">
+                  <AlertTriangle size={16} />
+                  <span>
+                    This removes all {countLabel(playlists.length, 'current playlist', 'current playlists')} and restores{' '}
+                    {countLabel(importPreview.playlists.length, 'playlist', 'playlists')} from this file. This cannot be undone.
+                  </span>
+                </p>
+              )}
+
+              {importError && (
+                <p className="playlist-import-error" role="alert"><AlertTriangle size={15} /> {importError}</p>
+              )}
+
+              <div className="confirm-actions">
+                <button
+                  type="button"
+                  className={importMode === 'replace' ? 'library-action danger' : 'library-action primary'}
+                  onClick={confirmImport}
+                  disabled={importBusy || (importMode === 'merge' && importPreview.playlists.length === 0)}
+                >
+                  {importMode === 'merge'
+                    ? `Add ${countLabel(importPlan.addedCount, 'playlist', 'playlists')}`
+                    : 'Replace all playlists'}
+                </button>
+                <button type="button" className="library-action" onClick={cancelImport} disabled={importBusy}>
+                  Cancel
+                </button>
+              </div>
+            </section>
           )}
 
           {playlists.length ? (

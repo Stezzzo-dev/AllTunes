@@ -33,6 +33,8 @@ import { parseFileName, readLocalMetadata } from '../src/data/localMetadata.js'
 import {
   toCatalogTrack, loadFavorites, saveFavorites, FAVORITES_KEY,
   loadPlaylists, savePlaylists, PLAYLISTS_KEY,
+  createPlaylistBackup, serializePlaylistBackup, parsePlaylistBackup, planPlaylistImport,
+  PLAYLIST_BACKUP_FORMAT, PLAYLIST_BACKUP_VERSION, PLAYLIST_BACKUP_LIMITS,
   loadQueueState, saveQueueState, QUEUE_KEY,
   RECENT_KEY, SEARCH_HISTORY_KEY,
 } from '../src/data/library.js'
@@ -1410,7 +1412,17 @@ test('App saves playlists on edits, not on mount, and protects other local store
   assert.match(app, /usePersistOnChange\(saveRecent, recent\)/)
   assert.match(app, /usePersistOnChange\(saveSearchHistory, searchHistory\)/)
   assert.match(app, /usePersistOnChange\(state => saveQueueState/)
-  assert.match(app, /function commitPlaylists\(next\) \{[\s\S]*?setPlaylists\(next\)[\s\S]*?savePlaylists\(next\)/)
+  assert.match(app, /function commitPlaylists\(next\) \{[\s\S]*?if \(!savePlaylists\(next\)\)[\s\S]*?return false[\s\S]*?playlistsRef\.current = next[\s\S]*?setPlaylists\(next\)[\s\S]*?return true/)
+  assert.match(app, /serializePlaylistBackup\(playlistsRef\.current\)/)
+  assert.match(app, /planPlaylistImport\(playlistsRef\.current, imported, mode\)/)
+  assert.match(app, /function createPlaylist[\s\S]*?if \(!commitPlaylists\(next\)\) return null/)
+  assert.match(app, /function renamePlaylist[\s\S]*?return commitPlaylists\(next\)/)
+  assert.match(app, /function deletePlaylist[\s\S]*?return commitPlaylists\(next\)/)
+  assert.match(app, /function addTrackToPlaylist[\s\S]*?return commitPlaylists\(next\)/)
+  assert.match(app, /function removeTrackFromPlaylist[\s\S]*?return commitPlaylists\(next\)/)
+  assert.match(app, /function importPlaylists[\s\S]*?if \(!commitPlaylists\(plan\.playlists\)\)/)
+  assert.match(app, /onExportPlaylists=\{actions\.exportPlaylists\}/)
+  assert.match(app, /onImportPlaylists=\{actions\.importPlaylists\}/)
   assert.match(app, /subscribeUpdate\(setAppUpdate\)/)
   assert.match(app, /setUpdateSafety\(\{[\s\S]*?playbackActive:[\s\S]*?localFilesActive:/)
   assert.match(app, /className="update-banner"/)
@@ -1725,4 +1737,368 @@ test('an update that never activates returns to ready instead of hanging', async
   } finally {
     resetUpdateManagerForTests()
   }
+})
+
+/* ---- Phase 8: playlist backup and restore ---- */
+
+const BACKUP_DATE = new Date('2026-12-23T12:00:00.000Z')
+
+function samplePlaylist(id = 'pl-1', name = 'Road Trip') {
+  return {
+    id,
+    name,
+    createdAt: 1700000000000,
+    tracks: [
+      {
+        id: 'ytmusic-9RfVp-GhKfs',
+        title: 'Creep',
+        channel: 'Radiohead',
+        thumbnail: 'https://i.ytimg.com/vi/9RfVp-GhKfs/mqdefault.jpg',
+        url: 'https://music.youtube.com/watch?v=9RfVp-GhKfs',
+        providerId: 'ytmusic',
+        duration: 238,
+        artistId: 'UCr_iyUANcn9OX_yy9piYoLw',
+      },
+      {
+        id: 'dQw4w9WgXcQ',
+        title: 'Video Song',
+        channel: 'Video Channel',
+        thumbnail: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
+        url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        providerId: 'youtube',
+      },
+    ],
+  }
+}
+
+test('playlist export uses the existing schema inside a versioned file', () => withLocalStorage(store => {
+  const raw = [
+    {
+      id: 'pl-export-1',
+      name: '  Road   Trip  ',
+      createdAt: 1700000000000,
+      extraField: 'drop me',
+      tracks: [
+        {
+          id: 'ytmusic-9RfVp-GhKfs',
+          title: 'Creep',
+          channel: 'Radiohead',
+          thumbnail: 'https://i.ytimg.com/vi/9RfVp-GhKfs/mqdefault.jpg',
+          url: 'https://music.youtube.com/watch?v=9RfVp-GhKfs',
+          providerId: 'ytmusic',
+          audioUrl: 'https://media.example/creep.m4a',
+          duration: 45.6,
+          artistId: 'UC123',
+          videoId: '9RfVp-GhKfs',
+          album: 'Pablo Honey',
+          source: 'cloud',
+        },
+        {
+          id: 'dQw4w9WgXcQ',
+          title: 'Video',
+          channel: 'Channel',
+          providerId: 'youtube',
+          thumbnail: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
+          url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        },
+      ],
+    },
+    { id: 'pl-empty', name: 'Empty', createdAt: 1700000000001, tracks: [] },
+  ]
+
+  const keepRaw = JSON.stringify([{ id: 'keep', name: 'Keep', createdAt: 1, tracks: [] }])
+  const favoriteRaw = JSON.stringify([{ id: 'fav', title: 'Favorite', providerId: 'youtube' }])
+  store.set(PLAYLISTS_KEY, keepRaw)
+  store.set(FAVORITES_KEY, favoriteRaw)
+
+  const backup = createPlaylistBackup(raw, { exportedAt: BACKUP_DATE })
+  assert.deepEqual(Object.keys(backup), ['format', 'version', 'exportedAt', 'playlists'])
+  assert.equal(backup.format, PLAYLIST_BACKUP_FORMAT)
+  assert.equal(backup.version, PLAYLIST_BACKUP_VERSION)
+  assert.equal(backup.format, 'alltunes-playlists')
+  assert.equal(backup.version, 1)
+  assert.equal(backup.exportedAt, '2026-12-23T12:00:00.000Z')
+  assert.equal(backup.playlists.length, 2)
+  assert.equal(backup.playlists[0].name, 'Road Trip')
+  assert.deepEqual(Object.keys(backup.playlists[0]), ['id', 'name', 'tracks', 'createdAt'])
+  assert.equal('extraField' in backup.playlists[0], false)
+  assert.deepEqual(backup.playlists[0].tracks[0], {
+    id: 'ytmusic-9RfVp-GhKfs',
+    title: 'Creep',
+    channel: 'Radiohead',
+    thumbnail: 'https://i.ytimg.com/vi/9RfVp-GhKfs/mqdefault.jpg',
+    url: 'https://music.youtube.com/watch?v=9RfVp-GhKfs',
+    providerId: 'ytmusic',
+    audioUrl: 'https://media.example/creep.m4a',
+    duration: 46,
+    artistId: 'UC123',
+  })
+  assert.equal('videoId' in backup.playlists[0].tracks[0], false)
+  assert.equal('album' in backup.playlists[0].tracks[0], false)
+  assert.equal('source' in backup.playlists[0].tracks[0], false)
+  assert.deepEqual(backup.playlists[1].tracks, [])
+
+  const serialized = serializePlaylistBackup(raw, { exportedAt: BACKUP_DATE })
+  assert.deepEqual(JSON.parse(serialized), backup)
+  assert.equal(store.get(PLAYLISTS_KEY), keepRaw)
+  assert.equal(store.get(FAVORITES_KEY), favoriteRaw)
+  assert.deepEqual([...store.keys()], [PLAYLISTS_KEY, FAVORITES_KEY])
+}))
+
+test('playlist backup round-trips through validation and the existing storage key', () => withLocalStorage(store => {
+  const source = [
+    samplePlaylist('pl-music', 'Music Mix'),
+    { id: 'pl-empty', name: 'Empty', createdAt: 1700000000001, tracks: [] },
+    {
+      id: 'pl-unicode',
+      name: 'Café — 日本語',
+      createdAt: 1700000000002,
+      tracks: [{
+        id: 'yt-abc',
+        title: 'Song “One”',
+        channel: 'Artist',
+        providerId: 'youtube',
+        url: 'https://www.youtube.com/watch?v=yt-abc',
+      }],
+    },
+  ]
+
+  const json = serializePlaylistBackup(source, { exportedAt: BACKUP_DATE })
+  const result = parsePlaylistBackup(json)
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.summary, {
+    playlistCount: 3,
+    trackCount: 3,
+    removedTracks: 0,
+    duplicateTracks: 0,
+    duplicateIds: 0,
+  })
+  assert.deepEqual(result.playlists, JSON.parse(json).playlists)
+  assert.equal(savePlaylists(result.playlists), true)
+  assert.equal(store.get(PLAYLISTS_KEY), JSON.stringify(result.playlists))
+  assert.deepEqual(loadPlaylists(), result.playlists)
+}))
+
+test('playlist import rejects invalid files and unsafe links before data changes', () => withLocalStorage(store => {
+  const base = createPlaylistBackup([
+    { id: 'pl-1', name: 'OK', createdAt: 1, tracks: [] },
+  ], { exportedAt: BACKUP_DATE })
+  const raw = JSON.stringify(base)
+  const keepRaw = JSON.stringify([{ id: 'keep', name: 'Keep', createdAt: 1, tracks: [] }])
+  store.set(PLAYLISTS_KEY, keepRaw)
+  const before = [...store.entries()]
+
+  const invalid = [
+    ['', /empty/],
+    ['{bad json', /not valid JSON/],
+    [JSON.stringify({ ...base, format: 'other' }), /not an AllTunes/],
+    [JSON.stringify({ ...base, version: 2 }), /version is not supported/],
+    [JSON.stringify({ ...base, exportedAt: 'not-a-date' }), /export date/],
+    [JSON.stringify({ ...base, playlists: {} }), /no playlist list/],
+    [JSON.stringify({ ...base, playlists: [null] }), /Playlist 1 is not valid/],
+    [JSON.stringify({ ...base, playlists: [{ ...base.playlists[0], name: '   ' }] }), /needs a name/],
+    [JSON.stringify({ ...base, playlists: [{ ...base.playlists[0], id: '' }] }), /no valid ID/],
+    [JSON.stringify({ ...base, playlists: [{ ...base.playlists[0], tracks: null }] }), /no track list/],
+    [JSON.stringify({ ...base, playlists: [{ ...base.playlists[0], createdAt: null }] }), /creation time/],
+    [JSON.stringify({ ...base, playlists: [{ ...base.playlists[0], tracks: [{ id: 'yt-1', title: 'Bad', providerId: 'youtube', url: 'javascript:alert(1)' }] }] }), /unsafe track link/],
+    [JSON.stringify({ ...base, playlists: [{ ...base.playlists[0], tracks: [{ id: 'yt-1', title: 'Bad', providerId: 'youtube', thumbnail: 'data:image/png;base64,AAA' }] }] }), /unsafe track link/],
+  ]
+
+  for (const [text, pattern] of invalid) {
+    const result = parsePlaylistBackup(text)
+    assert.equal(result.ok, false, `should reject: ${text.slice(0, 80)}`)
+    assert.equal(typeof result.error, 'string')
+    assert.match(result.error, pattern)
+  }
+
+  const tooBig = parsePlaylistBackup(raw, { byteLength: PLAYLIST_BACKUP_LIMITS.maxBytes + 1 })
+  assert.equal(tooBig.ok, false)
+  assert.match(tooBig.error, /larger than 5 MB/)
+
+  const tooBigWithFakeSmallSize = parsePlaylistBackup(
+    `${raw}${' '.repeat(PLAYLIST_BACKUP_LIMITS.maxBytes)}`,
+    { byteLength: 1 },
+  )
+  assert.equal(tooBigWithFakeSmallSize.ok, false, 'a small byteLength cannot bypass the real file size')
+  assert.match(tooBigWithFakeSmallSize.error, /larger than 5 MB/)
+
+  const tooManyPlaylists = parsePlaylistBackup(JSON.stringify({
+    ...base,
+    playlists: Array.from({ length: PLAYLIST_BACKUP_LIMITS.maxPlaylists + 1 }, (_, index) => ({
+      ...base.playlists[0], id: `pl-${index}`,
+    })),
+  }))
+  assert.equal(tooManyPlaylists.ok, false)
+  assert.match(tooManyPlaylists.error, /too many playlists/)
+
+  const tooManyTracks = parsePlaylistBackup(JSON.stringify({
+    ...base,
+    playlists: [{
+      ...base.playlists[0],
+      tracks: Array.from({ length: PLAYLIST_BACKUP_LIMITS.maxTracks + 1 }, () => ({ id: 'yt-x', title: 'X' })),
+    }],
+  }))
+  assert.equal(tooManyTracks.ok, false)
+  assert.match(tooManyTracks.error, /too many tracks/)
+
+  assert.deepEqual([...store.entries()], before)
+}))
+
+test('playlist validation counts skipped tracks and regenerates duplicate IDs', () => {
+  const backup = {
+    format: PLAYLIST_BACKUP_FORMAT,
+    version: PLAYLIST_BACKUP_VERSION,
+    exportedAt: BACKUP_DATE.toISOString(),
+    playlists: [
+      {
+        id: 'pl-dup',
+        name: '  Old   Mix  ',
+        createdAt: 123,
+        tracks: [
+          { id: 'audius-1', title: 'Removed provider', providerId: 'audius' },
+          { id: 'local-1', title: 'Local file', providerId: 'local', source: 'local', audioUrl: 'blob:x' },
+          { id: 'yt-ok', title: 'Still Here', providerId: 'youtube' },
+          { id: 'yt-ok', title: 'Duplicate', providerId: 'youtube' },
+          { id: 'yt-no-title', providerId: 'youtube' },
+        ],
+      },
+      {
+        id: 'pl-dup',
+        name: 'Second Copy',
+        createdAt: 456,
+        tracks: [{ id: 'yt-two', title: 'Two', providerId: 'youtube' }],
+      },
+    ],
+  }
+
+  const result = parsePlaylistBackup(JSON.stringify(backup))
+  assert.equal(result.ok, true)
+  assert.equal(result.playlists.length, 2)
+  assert.equal(result.playlists[0].name, 'Old Mix')
+  assert.deepEqual(result.playlists[0].tracks.map(track => track.id), ['yt-ok'])
+  assert.equal(result.playlists[0].id, 'pl-dup')
+  assert.equal(result.playlists[0].createdAt, 123)
+  assert.notEqual(result.playlists[1].id, 'pl-dup')
+  assert.match(result.playlists[1].id, /^pl-/)
+  assert.equal(result.playlists[1].name, 'Second Copy')
+  assert.equal(result.playlists[1].createdAt, 456)
+  assert.deepEqual(result.summary, {
+    playlistCount: 2,
+    trackCount: 2,
+    removedTracks: 4,
+    duplicateTracks: 1,
+    duplicateIds: 1,
+  })
+})
+
+test('merge keeps existing playlists unchanged and renames only colliding imports', () => {
+  const existing = [{
+    id: 'pl-same',
+    name: 'Mine',
+    createdAt: 10,
+    tracks: [{ id: 'yt-mine', title: 'Mine', channel: '', thumbnail: '', url: '', providerId: 'youtube' }],
+  }]
+  const imported = [
+    { id: 'pl-same', name: 'Backup Same', createdAt: 20, tracks: [{ id: 'yt-back', title: 'Back', channel: '', thumbnail: '', url: '', providerId: 'youtube' }] },
+    { id: 'pl-new', name: 'New', createdAt: 30, tracks: [] },
+    { id: 'pl-new', name: 'New Duplicate', createdAt: 40, tracks: [] },
+  ]
+  const existingBefore = JSON.parse(JSON.stringify(existing))
+  const importedBefore = JSON.parse(JSON.stringify(imported))
+
+  const plan = planPlaylistImport(existing, imported, 'merge')
+  assert.ok(plan)
+  assert.equal(plan.mode, 'merge')
+  assert.equal(plan.keptCount, 1)
+  assert.equal(plan.addedCount, 3)
+  assert.equal(plan.replacedCount, 0)
+  assert.equal(plan.renamedIds, 2)
+  assert.equal(plan.playlists.length, 4)
+  assert.strictEqual(plan.playlists[0], existing[0])
+  assert.deepEqual(plan.playlists[0], existingBefore[0])
+  assert.equal(plan.playlists[1].name, 'Backup Same')
+  assert.notEqual(plan.playlists[1].id, 'pl-same')
+  assert.match(plan.playlists[1].id, /^pl-/)
+  assert.strictEqual(plan.playlists[2], imported[1])
+  assert.equal(plan.playlists[3].name, 'New Duplicate')
+  assert.notEqual(plan.playlists[3].id, 'pl-new')
+  assert.equal(new Set(plan.playlists.map(playlist => playlist.id)).size, 4)
+  assert.deepEqual(existing, existingBefore)
+  assert.deepEqual(imported, importedBefore)
+})
+
+test('replace uses only the imported list in order and leaves the source untouched', () => {
+  const existing = [samplePlaylist('pl-old', 'Old')]
+  const imported = [samplePlaylist('pl-a', 'A'), { id: 'pl-b', name: 'B', createdAt: 22, tracks: [] }]
+  const existingBefore = JSON.parse(JSON.stringify(existing))
+  const importedBefore = JSON.parse(JSON.stringify(imported))
+
+  const plan = planPlaylistImport(existing, imported, 'replace')
+  assert.ok(plan)
+  assert.equal(plan.mode, 'replace')
+  assert.equal(plan.addedCount, 2)
+  assert.equal(plan.keptCount, 0)
+  assert.equal(plan.replacedCount, 1)
+  assert.equal(plan.renamedIds, 0)
+  assert.deepEqual(plan.playlists, imported)
+  assert.strictEqual(plan.playlists[0], imported[0])
+  assert.deepEqual(existing, existingBefore)
+  assert.deepEqual(imported, importedBefore)
+
+  const empty = planPlaylistImport(existing, [], 'replace')
+  assert.deepEqual(empty.playlists, [])
+  assert.equal(empty.addedCount, 0)
+  assert.equal(empty.replacedCount, 1)
+  assert.equal(planPlaylistImport(existing, imported, 'invalid'), null)
+})
+
+test('savePlaylists reports success and failure without changing stored data', () => {
+  withLocalStorage(store => {
+    assert.equal(savePlaylists([{ id: 'pl-save', name: 'Saved', createdAt: 1, tracks: [] }]), true)
+    assert.equal(JSON.parse(store.get(PLAYLISTS_KEY))[0].id, 'pl-save')
+  })
+
+  const before = JSON.stringify([{ id: 'keep', name: 'Keep', createdAt: 1, tracks: [] }])
+  const store = new Map([[PLAYLISTS_KEY, before]])
+  const originalWarn = console.warn
+  globalThis.localStorage = {
+    getItem: key => (store.has(key) ? store.get(key) : null),
+    setItem: () => { throw new Error('quota exceeded') },
+    removeItem: key => store.delete(key),
+  }
+  console.warn = () => {}
+  try {
+    assert.equal(savePlaylists([{ id: 'pl-new', name: 'New', createdAt: 2, tracks: [] }]), false)
+    assert.equal(store.get(PLAYLISTS_KEY), before)
+  } finally {
+    console.warn = originalWarn
+    delete globalThis.localStorage
+  }
+})
+
+test('loadPlaylists keeps one playlist per duplicate stored ID', () => withLocalStorage(store => {
+  store.set(PLAYLISTS_KEY, JSON.stringify([
+    { id: 'pl-dup', name: 'First', createdAt: 10, tracks: [] },
+    { id: 'pl-dup', name: 'Second', createdAt: 20, tracks: [] },
+  ]))
+  const loaded = loadPlaylists()
+  assert.equal(loaded.length, 2)
+  assert.equal(loaded[0].id, 'pl-dup')
+  assert.equal(loaded[0].name, 'First')
+  assert.notEqual(loaded[1].id, 'pl-dup')
+  assert.equal(loaded[1].name, 'Second')
+  assert.match(loaded[1].id, /^pl-/)
+}))
+
+test('playlist backup UI shows validation details before merge or replace', () => {
+  const view = readFileSync(fileURLToPath(new URL('../src/components/LibraryView.jsx', import.meta.url)), 'utf8')
+  assert.match(view, /parsePlaylistBackup\(await file\.text\(\), \{ byteLength: file\.size \}\)/)
+  assert.match(view, /type="file"[\s\S]*?accept="\.json,application\/json"/)
+  assert.match(view, /Import preview/)
+  assert.match(view, /<b>Merge<\/b>/)
+  assert.match(view, /<b>Replace<\/b>/)
+  assert.match(view, /onImportPlaylists\(importPreview\.playlists, importMode\)/)
+  assert.match(view, /This cannot be undone\./)
+  assert.match(view, /role="alert"/)
+  assert.match(view, /onExportPlaylists/)
 })

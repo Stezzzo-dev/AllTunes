@@ -56,7 +56,7 @@ import {
   RECENT_LIMIT,
   loadFavorites, saveFavorites,
   loadRecent, saveRecent,
-  loadPlaylists, savePlaylists,
+  loadPlaylists, savePlaylists, serializePlaylistBackup, planPlaylistImport,
   loadSearchHistory, saveSearchHistory, addSearchTerm,
   loadQueueState, saveQueueState,
   toCatalogTrack, normalizePlaylistName, makePlaylistId,
@@ -1810,12 +1810,16 @@ export default function App() {
     )
   }
 
-  // Playlist edits save to the existing alltunes-playlists-v1 key immediately.
-  // Nothing is written during load, so deployments cannot overwrite older data.
+  // Playlist edits save to the existing alltunes-playlists-v1 key first.
+  // The screen changes only after the browser confirms the save worked.
   function commitPlaylists(next) {
+    if (!savePlaylists(next)) {
+      showToast('Could not save playlists. Browser storage may be full or blocked.')
+      return false
+    }
     playlistsRef.current = next
     setPlaylists(next)
-    savePlaylists(next)
+    return true
   }
 
   function createPlaylist(name, firstTrack) {
@@ -1827,23 +1831,24 @@ export default function App() {
     const track = toCatalogTrack(firstTrack)
     if (track) tracks.push(track)
 
-    commitPlaylists([{ id, name: clean, tracks, createdAt: Date.now() }, ...playlistsRef.current])
+    const next = [{ id, name: clean, tracks, createdAt: Date.now() }, ...playlistsRef.current]
+    if (!commitPlaylists(next)) return null
     return id
   }
 
   function renamePlaylist(id, name) {
     const clean = normalizePlaylistName(name)
     if (!clean) return false
-    commitPlaylists(playlistsRef.current.map(playlist => (
+    const next = playlistsRef.current.map(playlist => (
       playlist.id === id ? { ...playlist, name: clean } : playlist
-    )))
-    return true
+    ))
+    return commitPlaylists(next)
   }
 
   function deletePlaylist(id) {
     const next = playlistsRef.current.filter(playlist => playlist.id !== id)
-    if (next.length === playlistsRef.current.length) return
-    commitPlaylists(next)
+    if (next.length === playlistsRef.current.length) return false
+    return commitPlaylists(next)
   }
 
   function addTrackToPlaylist(id, item) {
@@ -1853,20 +1858,56 @@ export default function App() {
     const target = playlistsRef.current.find(playlist => playlist.id === id)
     if (!target || target.tracks.some(saved => saved.id === track.id)) return false
 
-    commitPlaylists(playlistsRef.current.map(playlist => (
+    const next = playlistsRef.current.map(playlist => (
       playlist.id === id
         ? { ...playlist, tracks: [...playlist.tracks, track] }
         : playlist
-    )))
-    return true
+    ))
+    return commitPlaylists(next)
   }
 
   function removeTrackFromPlaylist(id, trackId) {
-    commitPlaylists(playlistsRef.current.map(playlist => (
+    const next = playlistsRef.current.map(playlist => (
       playlist.id === id
         ? { ...playlist, tracks: playlist.tracks.filter(track => track.id !== trackId) }
         : playlist
-    )))
+    ))
+    return commitPlaylists(next)
+  }
+
+  function exportPlaylists() {
+    try {
+      const json = serializePlaylistBackup(playlistsRef.current)
+      const blob = new Blob([json], { type: 'application/json;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `alltunes-playlists-${new Date().toISOString().slice(0, 10)}.json`
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 0)
+      return true
+    } catch (error) {
+      console.warn('AllTunes: could not export playlists.', error)
+      showToast('Could not export playlists.')
+      return false
+    }
+  }
+
+  function importPlaylists(imported, mode) {
+    const plan = planPlaylistImport(playlistsRef.current, imported, mode)
+    if (!plan) return { ok: false, error: 'Choose merge or replacement.' }
+    if (mode === 'merge' && plan.addedCount === 0) return { ok: true, plan }
+    if (!commitPlaylists(plan.playlists)) {
+      return { ok: false, error: 'Could not save playlists. Browser storage may be full or blocked.' }
+    }
+    if (mode === 'replace') {
+      showToast('Playlists restored from backup.')
+    } else {
+      showToast(`Imported ${plan.addedCount} ${plan.addedCount === 1 ? 'playlist' : 'playlists'}.`)
+    }
+    return { ok: true, plan }
   }
 
   function playPlaylist(id) {
@@ -2749,7 +2790,7 @@ export default function App() {
     search, play, toggleFavorite, openArtist, openAlbum, changeSource, openHome, openSearch,
     openStats, updateLibraryView, closeDetail, resolveDetailName, selectFromQueue,
     createPlaylist, renamePlaylist, deletePlaylist, removeTrackFromPlaylist, addTrackToPlaylist,
-    playPlaylist, playFavorites, playLocalFiles, handleRecentPlay, retryAudio,
+    exportPlaylists, importPlaylists, playPlaylist, playFavorites, playLocalFiles, handleRecentPlay, retryAudio,
     openSettings: () => { setShowSound(false); setShowSettings(true) },
     toggleSound: () => { setShowSettings(false); setShowSound(value => !value) },
     openLibraryLiked: () => openLibrary('liked'),
@@ -2851,6 +2892,8 @@ export default function App() {
               onDeletePlaylist={actions.deletePlaylist}
               onRemoveFromPlaylist={actions.removeTrackFromPlaylist}
               onAddTrackToPlaylist={actions.addTrackToPlaylist}
+              onExportPlaylists={actions.exportPlaylists}
+              onImportPlaylists={actions.importPlaylists}
               onPlayPlaylist={actions.playPlaylist}
               onPlayFavorites={actions.playFavorites}
               onOpenArtist={actions.openArtist}
