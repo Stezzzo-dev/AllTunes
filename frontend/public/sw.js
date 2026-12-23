@@ -3,7 +3,10 @@
 // offline message. It never intercepts API calls, audio/video requests or
 // cross-origin requests. Range requests stay untouched so stream seeking works.
 
-const CACHE_NAME = 'alltunes-shell-v2'
+const CACHE_PREFIX = 'alltunes-shell-'
+// Vite replaces this placeholder with a hash of the build's asset manifest.
+const BUILD_ID = '__ALLTUNES_BUILD_ID__'
+const CACHE_NAME = `${CACHE_PREFIX}v3-${BUILD_ID}`
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -16,8 +19,9 @@ const APP_SHELL = [
 ]
 
 // Cache the hashed JS/CSS files referenced by the current index.html and the
-// build's asset manifest (which includes lazy-loaded chunks) so the installed
-// app can still open every view when the device is offline after a first visit.
+// build's asset manifest (which includes lazy-loaded chunks and fonts) so the
+// installed app can still open every view when the device is offline after a
+// first visit.
 async function precacheBuildAssets() {
   try {
     const response = await fetch('/index.html', { cache: 'no-store' })
@@ -57,7 +61,11 @@ self.addEventListener('install', event => {
 self.addEventListener('activate', event => {
   event.waitUntil(
     caches.keys()
-      .then(keys => Promise.all(keys.filter(key => key !== CACHE_NAME).map(key => caches.delete(key))))
+      .then(keys => Promise.all(
+        keys
+          .filter(key => key.startsWith(CACHE_PREFIX) && key !== CACHE_NAME)
+          .map(key => caches.delete(key))
+      ))
       .then(() => self.clients.claim())
   )
 })
@@ -78,13 +86,14 @@ self.addEventListener('fetch', event => {
   ) return
 
   if (request.mode === 'navigate') {
-    event.respondWith(handleNavigation(request))
+    event.respondWith(handleNavigation(event))
     return
   }
 
   if (
     url.pathname.startsWith('/assets/') ||
     url.pathname.startsWith('/icons/') ||
+    url.pathname.startsWith('/art/') ||
     url.pathname === '/manifest.webmanifest' ||
     url.pathname === '/favicon.svg'
   ) {
@@ -92,31 +101,41 @@ self.addEventListener('fetch', event => {
   }
 })
 
-async function handleNavigation(request) {
+// Show the cached app shell immediately on repeat visits and refresh it in the
+// background. A changed sw.js (new BUILD_ID) installs fresh assets and removes
+// the previous cache, so stale JavaScript or CSS is not kept indefinitely.
+async function handleNavigation(event) {
+  const request = event.request
   const cache = await caches.open(CACHE_NAME)
+  let cached = null
   try {
-    const response = await fetch(request)
+    cached = (await cache.match('/index.html')) || (await cache.match('/'))
+  } catch (error) {
+    cached = null
+  }
+  const offlineResponse = () => new Response('AllTunes is offline. Connect to the internet and try again.', {
+    status: 503,
+    headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+  })
+  const refresh = fetch(request).then(response => {
     if (response && response.ok) {
-      const copy = response.clone()
-      cache.put('/index.html', copy).catch(() => {})
+      cache.put('/index.html', response.clone()).catch(() => {})
       return response
     }
-    // A gateway error from Funnel means Flask is not answering. Open the
-    // cached app shell so the app can show its own retry messages instead of
-    // a bare 502 page. Real 404s and other responses still pass through.
-    if (response && (response.status === 502 || response.status === 503 || response.status === 504)) {
-      const cached = (await cache.match('/index.html')) || (await cache.match('/'))
-      if (cached) return cached
+    // A gateway error from Funnel means Flask is not answering. Use the cached
+    // shell so the app can show its own retry messages instead of a bare 502.
+    if (response && (response.status === 502 || response.status === 503 || response.status === 504) && cached) {
+      return cached
     }
     return response
-  } catch (error) {
-    const cached = (await cache.match('/index.html')) || (await cache.match('/'))
-    if (cached) return cached
-    return new Response('AllTunes is offline. Connect to the internet and try again.', {
-      status: 503,
-      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-    })
+  }).catch(() => cached || offlineResponse())
+
+  if (cached) {
+    // Keep the worker alive long enough to update /index.html for the next visit.
+    event.waitUntil(refresh.then(() => undefined).catch(() => undefined))
+    return cached
   }
+  return refresh
 }
 
 async function cacheFirst(request) {

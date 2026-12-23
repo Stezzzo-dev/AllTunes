@@ -9,6 +9,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
@@ -536,7 +537,10 @@ test('Music trending maps backend items', async () => {
       return {
         ok: true,
         json: async () => ({
-          items: [{ videoId: '9RfVp-GhKfs', title: 'Creep', channel: 'Radiohead', duration: 238 }],
+          items: [{
+            videoId: '9RfVp-GhKfs', title: 'Creep', channel: 'Radiohead', duration: 238,
+            thumbnail: 'https://i.ytimg.com/vi/9RfVp-GhKfs/hqdefault.jpg?sqp=abc&rs=def',
+          }],
         }),
       }
     }
@@ -546,6 +550,7 @@ test('Music trending maps backend items', async () => {
     assert.equal(items[0].id, 'ytmusic-9RfVp-GhKfs')
     assert.equal(items[0].audioUrl, 'http://127.0.0.1:5000/api/ytmusic/audio/9RfVp-GhKfs')
     assert.equal(items[0].providerId, 'ytmusic')
+    assert.equal(items[0].thumbnail, 'https://i.ytimg.com/vi/9RfVp-GhKfs/mqdefault.jpg?sqp=abc&rs=def')
     await provider.trending({ chart: 'weird', limit: 999 })
     assert.equal(requestedUrls[1], 'http://127.0.0.1:5000/api/ytmusic/trending?chart=daily&limit=20')
   } finally {
@@ -943,7 +948,9 @@ test('PWA manifest, icons, and service worker are wired for iPhone', () => {
   assert.match(html, /viewport-fit=cover/)
   assert.match(html, /rel="preconnect" href="https:\/\/yt3\.googleusercontent\.com"/)
 
-  assert.match(sw, /alltunes-shell-v2/)
+  assert.match(sw, /CACHE_PREFIX = 'alltunes-shell-'/)
+  assert.match(sw, /__ALLTUNES_BUILD_ID__/)
+  assert.match(sw, /v3-\$\{BUILD_ID\}/)
   assert.match(sw, /asset-manifest\.json/)
   assert.match(sw, /manifestResponse\.ok/)
   assert.match(sw, /url\.pathname\.startsWith\('\/api\/'\)/)
@@ -953,6 +960,9 @@ test('PWA manifest, icons, and service worker are wired for iPhone', () => {
   assert.match(sw, /url\.origin !== self\.location\.origin/)
   assert.match(sw, /precacheBuildAssets/)
   assert.match(sw, /\/assets\//)
+  assert.match(sw, /\/art\//)
+  assert.match(sw, /handleNavigation\(event\)/)
+  assert.match(sw, /event\.waitUntil\(refresh/)
   for (const asset of ['favicon.svg', 'icons/apple-touch-icon.png', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable-512.png']) {
     assert.equal(existsSync(`${publicDir}${asset}`), true, `${asset} exists`)
     assert.match(sw, new RegExp(`'/${asset.replace(/\./g, '\\.')}'`))
@@ -1250,7 +1260,19 @@ test('production build keeps __PAGE_URL__ for Flask deep-link metadata', () => {
     })
     assert.equal(build.status, 0, build.stderr || build.stdout)
     const built = readFileSync(`${outDir}/index.html`, 'utf8')
+    const builtSw = readFileSync(`${outDir}/sw.js`, 'utf8')
+    const manifestText = readFileSync(`${outDir}/asset-manifest.json`, 'utf8')
+    const buildId = createHash('sha256').update(manifestText).update(built).digest('hex').slice(0, 12)
     assert.ok(built.includes('https://tunes.example/og-image.png'), 'build fills the social image origin')
+    const builtCssPath = built.match(/href="(\/assets\/index-[^"]+\.css)"/)?.[1]
+    assert.ok(builtCssPath, 'build links the hashed stylesheet')
+    const builtCss = readFileSync(`${outDir}${builtCssPath}`, 'utf8')
+    assert.match(builtCss, /dm-sans-latin-var-[^)'"]+\.woff2/, 'stylesheet references the hashed DM Sans font')
+    assert.match(builtCss, /space-grotesk-latin-var-[^)'"]+\.woff2/, 'stylesheet references the hashed Space Grotesk font')
+    assert.equal(built.includes('fonts.googleapis.com'), false, 'build has no render-blocking Google Fonts CSS import')
+    assert.ok(builtSw.includes(`const BUILD_ID = '${buildId}'`), 'service worker embeds the asset manifest build id')
+    assert.match(builtSw, /v3-\$\{BUILD_ID\}/, 'service worker cache name includes the build id')
+    assert.equal(builtSw.includes('__ALLTUNES_BUILD_ID__'), false, 'build replaces the service worker build id placeholder')
     assert.ok(built.includes('<link rel="canonical" href="__PAGE_URL__" />'), 'canonical URL stays for Flask')
     assert.ok(built.includes('<meta property="og:url" content="__PAGE_URL__" />'), 'og:url stays for Flask')
     assert.ok(built.includes('"url": "__PAGE_URL__"'), 'JSON-LD URL stays for Flask')
@@ -1265,6 +1287,8 @@ test('production build keeps __PAGE_URL__ for Flask deep-link metadata', () => {
     }
     assert.ok(manifest.some(file => file.startsWith('assets/LibraryView-')), 'lazy LibraryView chunk is listed')
     assert.ok(manifest.some(file => file.startsWith('assets/YouTubePlayer-')), 'lazy YouTubePlayer chunk is listed')
+    assert.ok(manifest.some(file => file.startsWith('assets/dm-sans-latin-var-') && file.endsWith('.woff2')), 'self-hosted DM Sans is listed')
+    assert.ok(manifest.some(file => file.startsWith('assets/space-grotesk-latin-var-') && file.endsWith('.woff2')), 'self-hosted Space Grotesk is listed')
   } finally {
     rmSync(outDir, { recursive: true, force: true })
   }

@@ -42,6 +42,16 @@ function relayUrl(videoId) {
   return videoId ? `${BACKEND_API_BASE}/ytmusic/audio/${encodeURIComponent(videoId)}` : ''
 }
 
+// Track rows, the player bar, and lock-screen artwork never need more than a
+// 320x180 image. YouTube's hqdefault thumbnails are 480x360 and 2-3x larger.
+function trackThumbnail(value) {
+  const url = cleanText(value, '')
+  return url.replace(
+    /^(https:\/\/i\.ytimg\.com\/vi\/[A-Za-z0-9_-]{11}\/)hqdefault\.jpg(?=\?|$)/,
+    '$1mqdefault.jpg',
+  )
+}
+
 function mapTrack(raw) {
   if (!raw || typeof raw !== 'object') return null
   const videoId = cleanText(String(raw.videoId || ''), '')
@@ -52,7 +62,7 @@ function mapTrack(raw) {
     videoId,
     title: cleanText(raw.title, 'Untitled track'),
     channel: cleanText(raw.channel, 'AllTunes'),
-    thumbnail: cleanText(raw.thumbnail, ''),
+    thumbnail: trackThumbnail(raw.thumbnail),
     url: cleanText(raw.url, `${WEB_BASE}/watch?v=${videoId}`),
     audioUrl: relayUrl(videoId),
     providerId: 'ytmusic',

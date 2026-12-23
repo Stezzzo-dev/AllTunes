@@ -1,3 +1,4 @@
+import gzip
 import ipaddress
 import logging
 import os
@@ -163,6 +164,93 @@ def add_security_headers(response):
     response.headers.setdefault("Content-Security-Policy", "frame-ancestors 'none'")
     if request.is_secure:
         response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
+    return response
+
+
+# ---- Response compression and public API caching ----
+# Tailscale Funnel passes Flask responses through without adding compression,
+# so the home server gzips its own text assets and JSON. Audio relay responses
+# have a non-text MIME type and are never compressed; range responses are
+# excluded explicitly so byte ranges stay exact.
+_GZIP_MIN_BYTES = 1024
+_GZIP_MIMETYPES = frozenset({
+    "application/javascript",
+    "application/json",
+    "application/manifest+json",
+    "image/svg+xml",
+    "text/css",
+    "text/html",
+    "text/javascript",
+    "text/plain",
+})
+_PUBLIC_API_CACHE_CONTROL = "public, max-age=60, stale-while-revalidate=240"
+
+
+def _accepts_gzip(value):
+    explicit = None
+    wildcard = None
+    for part in (value or "").lower().split(","):
+        tokens = [token.strip() for token in part.split(";")]
+        coding = tokens[0] if tokens else ""
+        if coding not in {"gzip", "*"}:
+            continue
+        quality = 1.0
+        for param in tokens[1:]:
+            if param.startswith("q="):
+                try:
+                    quality = float(param[2:])
+                except ValueError:
+                    quality = 0.0
+        if coding == "gzip":
+            explicit = quality
+        else:
+            wildcard = quality
+    if explicit is not None:
+        return explicit > 0
+    return bool(wildcard and wildcard > 0)
+
+
+def _add_vary(response, token):
+    existing = [value.strip() for value in (response.headers.get("Vary") or "").split(",") if value.strip()]
+    if token.lower() not in {value.lower() for value in existing}:
+        existing.append(token)
+        response.headers["Vary"] = ", ".join(existing)
+
+
+def _api_cache_control(path):
+    if path in {"/api/search", "/api/ytmusic/search", "/api/ytmusic/trending"} or path.startswith((
+        "/api/ytmusic/artist/",
+        "/api/ytmusic/collection/",
+    )):
+        return _PUBLIC_API_CACHE_CONTROL
+    return None
+
+
+@app.after_request
+def compress_and_cache_response(response):
+    if request.method == "GET" and response.status_code == 200 and response.mimetype in _GZIP_MIMETYPES:
+        _add_vary(response, "Accept-Encoding")
+        if (
+            not response.headers.get("Content-Encoding")
+            and not response.headers.get("Content-Range")
+            and _accepts_gzip(request.headers.get("Accept-Encoding", ""))
+        ):
+            response.direct_passthrough = False
+            data = response.get_data()
+            if len(data) >= _GZIP_MIN_BYTES:
+                compressed = gzip.compress(data, compresslevel=6, mtime=0)
+                if len(compressed) < len(data):
+                    response.set_data(compressed)
+                    response.headers["Content-Encoding"] = "gzip"
+    if (
+        request.method == "GET"
+        and response.status_code == 200
+        and response.mimetype == "application/json"
+        and "Cache-Control" not in response.headers
+    ):
+        cache_control = _api_cache_control(request.path)
+        if cache_control:
+            response.headers["Cache-Control"] = cache_control
     return response
 
 

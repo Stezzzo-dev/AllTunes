@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { defineConfig, loadEnv } from 'vite'
 import react from '@vitejs/plugin-react'
 
@@ -53,6 +56,35 @@ export function allTunesAssetManifestPlugin() {
   }
 }
 
+// Put a hash of the build's asset manifest and index.html into sw.js. The
+// service worker byte changes on every deployment with new output, so browsers
+// install the new worker, precache the new files, and delete the old cache.
+export function allTunesServiceWorkerVersionPlugin() {
+  let outDir = ''
+  return {
+    name: 'alltunes-service-worker-version',
+    apply: 'build',
+    enforce: 'post',
+    configResolved(config) {
+      outDir = resolve(config.root, config.build.outDir)
+    },
+    closeBundle() {
+      const manifestPath = resolve(outDir, 'asset-manifest.json')
+      const indexPath = resolve(outDir, 'index.html')
+      const swPath = resolve(outDir, 'sw.js')
+      if (!existsSync(manifestPath) || !existsSync(indexPath) || !existsSync(swPath)) return
+      const buildId = createHash('sha256')
+        .update(readFileSync(manifestPath, 'utf8'))
+        .update(readFileSync(indexPath, 'utf8'))
+        .digest('hex')
+        .slice(0, 12)
+      const source = readFileSync(swPath, 'utf8')
+      const versioned = source.replaceAll('__ALLTUNES_BUILD_ID__', buildId)
+      if (versioned !== source) writeFileSync(swPath, versioned)
+    },
+  }
+}
+
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '')
   const configured = String(
@@ -60,7 +92,7 @@ export default defineConfig(({ mode }) => {
   ).trim().replace(/\/+$/, '')
 
   return {
-    plugins: [react(), allTunesSiteUrlPlugin(configured), allTunesAssetManifestPlugin()],
+    plugins: [react(), allTunesSiteUrlPlugin(configured), allTunesAssetManifestPlugin(), allTunesServiceWorkerVersionPlugin()],
     server: { port: 5173, proxy: apiProxy },
     preview: { port: 4173, proxy: apiProxy },
   }
