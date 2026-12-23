@@ -190,6 +190,40 @@ export function savePlaylists(playlists) {
   return writeJson(PLAYLISTS_KEY, Array.isArray(playlists) ? playlists : [], 'playlists')
 }
 
+export function getStoredPlaylistsRaw() {
+  if (!storageAvailable()) return null
+  try {
+    return localStorage.getItem(PLAYLISTS_KEY)
+  } catch (error) {
+    return null
+  }
+}
+
+// Save only if another tab has not changed the shared playlist key since this
+// tab last read or saved it. A conflict returns the newer raw value unchanged.
+export function savePlaylistsIfUnchanged(playlists, expectedRaw) {
+  if (!storageAvailable()) return { status: 'failed', raw: null }
+
+  let currentRaw
+  try {
+    currentRaw = localStorage.getItem(PLAYLISTS_KEY)
+  } catch (error) {
+    console.warn('AllTunes: could not read playlists.', error)
+    return { status: 'failed', raw: null }
+  }
+
+  if (currentRaw !== expectedRaw) return { status: 'conflict', raw: currentRaw }
+
+  try {
+    const raw = JSON.stringify(Array.isArray(playlists) ? playlists : [])
+    localStorage.setItem(PLAYLISTS_KEY, raw)
+    return { status: 'saved', raw }
+  } catch (error) {
+    console.warn('AllTunes: could not save playlists.', error)
+    return { status: 'failed', raw: currentRaw }
+  }
+}
+
 /* ---- Playlist backup and restore ---- */
 
 function isPlainObject(value) {

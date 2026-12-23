@@ -43,11 +43,19 @@ async function precacheBuildAssets() {
 }
 
 self.addEventListener('install', event => {
-  event.waitUntil(
-    caches.open(CACHE_NAME)
-      .then(cache => cache.addAll(APP_SHELL))
-      .then(() => precacheBuildAssets())
-  )
+  event.waitUntil((async () => {
+    const hadCache = await caches.has(CACHE_NAME)
+    const cache = await caches.open(CACHE_NAME)
+    try {
+      await cache.addAll(APP_SHELL)
+      await precacheBuildAssets()
+    } catch (error) {
+      // Do not leave a partial cache behind when this install fails. Keep an
+      // existing cache with the same build ID because an active worker may use it.
+      if (!hadCache) await caches.delete(CACHE_NAME).catch(() => {})
+      throw error
+    }
+  })())
 })
 
 self.addEventListener('activate', event => {

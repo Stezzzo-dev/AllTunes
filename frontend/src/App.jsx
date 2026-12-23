@@ -56,7 +56,8 @@ import {
   RECENT_LIMIT,
   loadFavorites, saveFavorites,
   loadRecent, saveRecent,
-  loadPlaylists, savePlaylists, serializePlaylistBackup, planPlaylistImport,
+  loadPlaylists, getStoredPlaylistsRaw, savePlaylistsIfUnchanged,
+  PLAYLISTS_KEY, serializePlaylistBackup, planPlaylistImport,
   loadSearchHistory, saveSearchHistory, addSearchTerm,
   loadQueueState, saveQueueState,
   toCatalogTrack, normalizePlaylistName, makePlaylistId,
@@ -248,6 +249,8 @@ export default function App() {
   const queueCycleRef = useRef(savedQueueRef.current.cycle)
   const playlistsRef = useRef(playlists)
   playlistsRef.current = playlists
+  const playlistsRawRef = useRef(undefined)
+  if (playlistsRawRef.current === undefined) playlistsRawRef.current = getStoredPlaylistsRaw()
   const searchAbortRef = useRef(null)
   const toastTimerRef = useRef(null)
   const lastPlaySourceRef = useRef('unknown')
@@ -436,6 +439,28 @@ export default function App() {
   const savedQueueSlice = useMemo(() => ({ current, queue }), [current, queue])
   // Local files use blob URLs, so the storage helper keeps only catalog tracks.
   usePersistOnChange(state => saveQueueState({ ...state, cycle: queueCycleRef.current }), savedQueueSlice)
+
+  // Another tab can change the shared playlist key. Follow the stored value
+  // without writing it back, and keep the latest raw value for conflict checks.
+  useEffect(() => {
+    function handleStorage(event) {
+      if (event.key !== null && event.key !== PLAYLISTS_KEY) return
+      let localArea = null
+      try {
+        localArea = window.localStorage
+      } catch (error) {
+        localArea = null
+      }
+      if (event.storageArea && localArea && event.storageArea !== localArea) return
+      const synced = loadPlaylists()
+      playlistsRef.current = synced
+      setPlaylists(synced)
+      playlistsRawRef.current = getStoredPlaylistsRaw()
+      showToast('Playlists updated in another tab.')
+    }
+    window.addEventListener('storage', handleStorage)
+    return () => window.removeEventListener('storage', handleStorage)
+  }, [])
 
   // Do not reload in the middle of playback, while audio is loading, or while
   // session-only Local Files are loaded. Playlists are saved synchronously on
@@ -1812,14 +1837,25 @@ export default function App() {
 
   // Playlist edits save to the existing alltunes-playlists-v1 key first.
   // The screen changes only after the browser confirms the save worked.
+  // If another tab changed the stored value first, sync instead of overwriting it.
   function commitPlaylists(next) {
-    if (!savePlaylists(next)) {
-      showToast('Could not save playlists. Browser storage may be full or blocked.')
-      return false
+    const result = savePlaylistsIfUnchanged(next, playlistsRawRef.current)
+    if (result.status === 'conflict') {
+      const synced = loadPlaylists()
+      playlistsRef.current = synced
+      setPlaylists(synced)
+      playlistsRawRef.current = getStoredPlaylistsRaw()
+      showToast('Playlists changed in another tab. Review them and try again.')
+      return { ok: false, reason: 'conflict' }
     }
+    if (result.status !== 'saved') {
+      showToast('Could not save playlists. Browser storage may be full or blocked.')
+      return { ok: false, reason: 'failed' }
+    }
+    playlistsRawRef.current = result.raw
     playlistsRef.current = next
     setPlaylists(next)
-    return true
+    return { ok: true, reason: '' }
   }
 
   function createPlaylist(name, firstTrack) {
@@ -1832,7 +1868,7 @@ export default function App() {
     if (track) tracks.push(track)
 
     const next = [{ id, name: clean, tracks, createdAt: Date.now() }, ...playlistsRef.current]
-    if (!commitPlaylists(next)) return null
+    if (!commitPlaylists(next).ok) return null
     return id
   }
 
@@ -1842,13 +1878,13 @@ export default function App() {
     const next = playlistsRef.current.map(playlist => (
       playlist.id === id ? { ...playlist, name: clean } : playlist
     ))
-    return commitPlaylists(next)
+    return commitPlaylists(next).ok
   }
 
   function deletePlaylist(id) {
     const next = playlistsRef.current.filter(playlist => playlist.id !== id)
     if (next.length === playlistsRef.current.length) return false
-    return commitPlaylists(next)
+    return commitPlaylists(next).ok
   }
 
   function addTrackToPlaylist(id, item) {
@@ -1863,7 +1899,7 @@ export default function App() {
         ? { ...playlist, tracks: [...playlist.tracks, track] }
         : playlist
     ))
-    return commitPlaylists(next)
+    return commitPlaylists(next).ok
   }
 
   function removeTrackFromPlaylist(id, trackId) {
@@ -1872,7 +1908,7 @@ export default function App() {
         ? { ...playlist, tracks: playlist.tracks.filter(track => track.id !== trackId) }
         : playlist
     ))
-    return commitPlaylists(next)
+    return commitPlaylists(next).ok
   }
 
   function exportPlaylists() {
@@ -1899,8 +1935,14 @@ export default function App() {
     const plan = planPlaylistImport(playlistsRef.current, imported, mode)
     if (!plan) return { ok: false, error: 'Choose merge or replacement.' }
     if (mode === 'merge' && plan.addedCount === 0) return { ok: true, plan }
-    if (!commitPlaylists(plan.playlists)) {
-      return { ok: false, error: 'Could not save playlists. Browser storage may be full or blocked.' }
+    const saved = commitPlaylists(plan.playlists)
+    if (!saved.ok) {
+      return {
+        ok: false,
+        error: saved.reason === 'conflict'
+          ? 'Playlists changed in another tab. Review them and try again.'
+          : 'Could not save playlists. Browser storage may be full or blocked.',
+      }
     }
     if (mode === 'replace') {
       showToast('Playlists restored from backup.')

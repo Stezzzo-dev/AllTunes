@@ -12,6 +12,7 @@ import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
 
 import {
   DEFAULT_PLAYBACK,
@@ -32,7 +33,7 @@ import { paletteFromPixels, applyDynamicTheme, clearDynamicTheme } from '../src/
 import { parseFileName, readLocalMetadata } from '../src/data/localMetadata.js'
 import {
   toCatalogTrack, loadFavorites, saveFavorites, FAVORITES_KEY,
-  loadPlaylists, savePlaylists, PLAYLISTS_KEY,
+  loadPlaylists, savePlaylists, getStoredPlaylistsRaw, savePlaylistsIfUnchanged, PLAYLISTS_KEY,
   createPlaylistBackup, serializePlaylistBackup, parsePlaylistBackup, planPlaylistImport,
   PLAYLIST_BACKUP_FORMAT, PLAYLIST_BACKUP_VERSION, PLAYLIST_BACKUP_LIMITS,
   loadQueueState, saveQueueState, QUEUE_KEY,
@@ -991,6 +992,7 @@ test('PWA manifest, icons, and service worker are wired for iPhone', () => {
   assert.match(sw, /self\.skipWaiting\(\)/)
   assert.match(sw, /key\.startsWith\(CACHE_PREFIX\) && key !== CACHE_NAME/)
   assert.match(sw, /precacheBuildAssets\(\)[\s\S]*?await cache\.addAll/)
+  assert.match(sw, /if \(!hadCache\) await caches\.delete\(CACHE_NAME\)/)
   assert.match(sw, /if \(cached\) return cached/)
   assert.match(sw, /cache\.put\('\/index\.html', response\.clone\(\)\)\.catch/)
   assert.doesNotMatch(sw, /cache\.put\('\/index\.html'[\s\S]{0,80}handleNavigation/)
@@ -1412,15 +1414,16 @@ test('App saves playlists on edits, not on mount, and protects other local store
   assert.match(app, /usePersistOnChange\(saveRecent, recent\)/)
   assert.match(app, /usePersistOnChange\(saveSearchHistory, searchHistory\)/)
   assert.match(app, /usePersistOnChange\(state => saveQueueState/)
-  assert.match(app, /function commitPlaylists\(next\) \{[\s\S]*?if \(!savePlaylists\(next\)\)[\s\S]*?return false[\s\S]*?playlistsRef\.current = next[\s\S]*?setPlaylists\(next\)[\s\S]*?return true/)
+  assert.match(app, /addEventListener\('storage', handleStorage\)/)
+  assert.match(app, /function commitPlaylists\(next\) \{[\s\S]*?const result = savePlaylistsIfUnchanged\(next, playlistsRawRef\.current\)[\s\S]*?if \(result\.status !== 'saved'\)[\s\S]*?return \{ ok: false, reason: 'failed' \}[\s\S]*?playlistsRawRef\.current = result\.raw[\s\S]*?playlistsRef\.current = next[\s\S]*?setPlaylists\(next\)[\s\S]*?return \{ ok: true, reason: '' \}/)
   assert.match(app, /serializePlaylistBackup\(playlistsRef\.current\)/)
   assert.match(app, /planPlaylistImport\(playlistsRef\.current, imported, mode\)/)
-  assert.match(app, /function createPlaylist[\s\S]*?if \(!commitPlaylists\(next\)\) return null/)
-  assert.match(app, /function renamePlaylist[\s\S]*?return commitPlaylists\(next\)/)
-  assert.match(app, /function deletePlaylist[\s\S]*?return commitPlaylists\(next\)/)
-  assert.match(app, /function addTrackToPlaylist[\s\S]*?return commitPlaylists\(next\)/)
-  assert.match(app, /function removeTrackFromPlaylist[\s\S]*?return commitPlaylists\(next\)/)
-  assert.match(app, /function importPlaylists[\s\S]*?if \(!commitPlaylists\(plan\.playlists\)\)/)
+  assert.match(app, /function createPlaylist[\s\S]*?if \(!commitPlaylists\(next\)\.ok\) return null/)
+  assert.match(app, /function renamePlaylist[\s\S]*?return commitPlaylists\(next\)\.ok/)
+  assert.match(app, /function deletePlaylist[\s\S]*?return commitPlaylists\(next\)\.ok/)
+  assert.match(app, /function addTrackToPlaylist[\s\S]*?return commitPlaylists\(next\)\.ok/)
+  assert.match(app, /function removeTrackFromPlaylist[\s\S]*?return commitPlaylists\(next\)\.ok/)
+  assert.match(app, /function importPlaylists[\s\S]*?const saved = commitPlaylists\(plan\.playlists\)[\s\S]*?if \(!saved\.ok\)/)
   assert.match(app, /onExportPlaylists=\{actions\.exportPlaylists\}/)
   assert.match(app, /onImportPlaylists=\{actions\.importPlaylists\}/)
   assert.match(app, /subscribeUpdate\(setAppUpdate\)/)
@@ -2070,10 +2073,91 @@ test('savePlaylists reports success and failure without changing stored data', (
   try {
     assert.equal(savePlaylists([{ id: 'pl-new', name: 'New', createdAt: 2, tracks: [] }]), false)
     assert.equal(store.get(PLAYLISTS_KEY), before)
+    const guarded = savePlaylistsIfUnchanged([{ id: 'pl-new', name: 'New', createdAt: 2, tracks: [] }], before)
+    assert.deepEqual(guarded, { status: 'failed', raw: before })
+    assert.equal(store.get(PLAYLISTS_KEY), before)
   } finally {
     console.warn = originalWarn
     delete globalThis.localStorage
   }
+})
+
+test('playlist save guard keeps newer data from another tab', () => withLocalStorage(store => {
+  const first = [{ id: 'pl-1', name: 'First', createdAt: 1, tracks: [] }]
+  store.set(PLAYLISTS_KEY, JSON.stringify(first))
+  assert.equal(getStoredPlaylistsRaw(), JSON.stringify(first))
+
+  const newer = [{ id: 'pl-2', name: 'Newer Tab', createdAt: 2, tracks: [] }]
+  store.set(PLAYLISTS_KEY, JSON.stringify(newer))
+  const conflict = savePlaylistsIfUnchanged([{ id: 'pl-stale', name: 'Stale Tab', createdAt: 3, tracks: [] }], JSON.stringify(first))
+  assert.equal(conflict.status, 'conflict')
+  assert.equal(conflict.raw, JSON.stringify(newer))
+  assert.equal(store.get(PLAYLISTS_KEY), JSON.stringify(newer), 'a conflict does not overwrite stored playlists')
+
+  const currentRaw = getStoredPlaylistsRaw()
+  const merged = [...newer, { id: 'pl-3', name: 'Added After Sync', createdAt: 4, tracks: [] }]
+  const saved = savePlaylistsIfUnchanged(merged, currentRaw)
+  assert.equal(saved.status, 'saved')
+  assert.equal(saved.raw, JSON.stringify(merged))
+  assert.equal(store.get(PLAYLISTS_KEY), JSON.stringify(merged))
+}))
+
+test('a failed service worker install removes a new partial cache and keeps the old cache', async () => {
+  const swSource = readFileSync(fileURLToPath(new URL('../public/sw.js', import.meta.url)), 'utf8')
+  const newCacheName = 'alltunes-shell-v3-__ALLTUNES_BUILD_ID__'
+  const oldCacheName = 'alltunes-shell-v3-previous'
+
+  async function runInstall({ existingCache = false } = {}) {
+    const stores = new Map([[oldCacheName, new Map()]])
+    if (existingCache) stores.set(newCacheName, new Map([['/existing', true]]))
+    const deleted = []
+    const caches = {
+      async has(name) { return stores.has(name) },
+      async open(name) {
+        if (!stores.has(name)) stores.set(name, new Map())
+        const entries = stores.get(name)
+        return {
+          async addAll(urls) {
+            for (const url of urls) {
+              if (String(url) === '/assets/fail.js') throw new Error('asset download failed')
+              entries.set(String(url), true)
+            }
+          },
+        }
+      },
+      async delete(name) {
+        deleted.push(name)
+        return stores.delete(name)
+      },
+    }
+    let installHandler = null
+    const self = {
+      location: { origin: 'https://tunes.example' },
+      addEventListener(type, handler) {
+        if (type === 'install') installHandler = handler
+      },
+    }
+    const fetch = async url => {
+      if (url === '/index.html') return new Response('<script src="/assets/index.js"></script>', { status: 200 })
+      if (url === '/asset-manifest.json') return new Response(JSON.stringify(['assets/fail.js']), { status: 200 })
+      throw new Error(`Unexpected fetch ${url}`)
+    }
+    vm.runInNewContext(swSource, { self, caches, fetch, Response, URL, console })
+    assert.equal(typeof installHandler, 'function', 'service worker registers an install handler')
+    let waitPromise = null
+    installHandler({ waitUntil(promise) { waitPromise = promise } })
+    await assert.rejects(waitPromise, /asset download failed/)
+    return { stores, deleted }
+  }
+
+  const fresh = await runInstall()
+  assert.ok(fresh.deleted.includes(newCacheName), 'failed install deletes its partial new cache')
+  assert.equal(fresh.stores.has(newCacheName), false)
+  assert.equal(fresh.stores.has(oldCacheName), true, 'the active old cache stays intact')
+
+  const existing = await runInstall({ existingCache: true })
+  assert.equal(existing.deleted.length, 0, 'a cache already used by an active worker is not deleted')
+  assert.equal(existing.stores.has(newCacheName), true)
 })
 
 test('loadPlaylists keeps one playlist per duplicate stored ID', () => withLocalStorage(store => {
